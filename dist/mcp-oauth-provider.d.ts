@@ -56,18 +56,24 @@ export declare class McpOAuthProvider implements OAuthClientProvider {
     private flowIssuerMismatch;
     private flowState;
     private invalidatedAccessToken;
+    /** Bumped on every provider-local token rejection; lets tokens() detect one that happened while it awaited. */
+    private fullInvalidationEpoch;
     private invalidatedClientId;
     private staleRedirectClientId;
     private lastObservedClientId;
     private lastSavedAccessToken;
     private pendingAuthAccessToken;
     private readonly assertAuthority;
+    private readonly authGuard;
+    private rereadingClientInformation;
     constructor(serverName: string, serverUrl: string, config: McpOAuthConfig, callbacks: McpOAuthCallbacks, storageOptions?: AuthStorageOptions, runtimeSignal?: AbortSignal | undefined, initialState?: string, authority?: OAuthAuthority);
     setAuthFetch(fetchFn: OAuthFetch): void;
     private get usesClientCredentials();
     private get discoveredIssuer();
     deactivate(): void;
     private assertStoredIssuerBindings;
+    /** True when no stored issuer binding contradicts `issuer` (non-throwing twin of assertStoredIssuerBindings). */
+    private canBindIssuer;
     private throwIfInactive;
     /**
      * The redirect URL for OAuth callbacks.

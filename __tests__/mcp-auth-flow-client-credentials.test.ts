@@ -450,6 +450,8 @@ describe("mcp-auth-flow explicit auth", () => {
 
     const first = removeAuth("overlap");
     const second = removeAuth("overlap");
+    // The queued credential lookup now precedes callback-server cleanup.
+    await vi.waitFor(() => expect(mocks.stopCallbackServerIfIdle).toHaveBeenCalledTimes(2));
     await expect(startAuth("overlap", definition.url, definition)).rejects.toThrow("OAuth flow is no longer active");
     releaseFirst();
     await first;
@@ -912,6 +914,33 @@ describe("mcp-auth-flow explicit auth", () => {
     await shutdownOAuth(runtimeB);
     rmSync(projectA, { recursive: true, force: true });
     rmSync(projectB, { recursive: true, force: true });
+  });
+
+  it("shutdown detaches a pending flow without a synchronous store read, then clears the persisted state as a queued job", async () => {
+    mocks.sdkAuth.mockImplementationOnce(async provider => {
+      await provider.redirectToAuthorization(new URL("https://auth.example.com/pending"));
+      return "REDIRECT";
+    });
+    const { createOAuthRuntime, hasPendingAuth, shutdownOAuth, startAuth } = await import("../mcp-auth-flow.ts");
+    const { getOAuthState, getTestAuthSecretStoreReadCount, updateOAuthState } = await import("../mcp-auth.ts");
+    const { runKeyringJob } = await import("../keyring-queue.ts");
+    const runtime = createOAuthRuntime();
+    const serverUrl = "https://api.example.com/mcp";
+    await startAuth("shutdown-pending", serverUrl, { url: serverUrl, auth: "oauth" }, { runtime });
+    const oauthState = mocks.ensureCallbackServer.mock.calls.at(-1)![0].oauthState as string;
+    updateOAuthState("shutdown-pending", oauthState, serverUrl);
+    expect(hasPendingAuth("shutdown-pending", {}, runtime)).toBe(true);
+
+    let release!: () => void;
+    const blocker = runKeyringJob({ lane: "native", key: "shutdown-pending", mutates: true }, () => new Promise<void>((resolve) => { release = resolve; }));
+    const readsBefore = getTestAuthSecretStoreReadCount();
+    await shutdownOAuth(runtime); // must not wait behind the blocked credential queue
+
+    expect(getTestAuthSecretStoreReadCount()).toBe(readsBefore);
+    expect(hasPendingAuth("shutdown-pending", {}, runtime)).toBe(false);
+    release();
+    await blocker;
+    await vi.waitFor(() => expect(getOAuthState("shutdown-pending")).toBeUndefined());
   });
 
   it("keeps OS and encrypted pending flows isolated in one runtime", async () => {

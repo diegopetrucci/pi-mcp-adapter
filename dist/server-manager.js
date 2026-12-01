@@ -15,8 +15,8 @@ import { isMcpUiEnabled } from "./ui-viewer-preference.js";
 import { isBuiltInAgentPlugin } from "./agent-plugin-provenance.js";
 import { McpOAuthProvider } from "./mcp-oauth-provider.js";
 import { explainRegistrationRejection, extractOAuthConfig, supportsOAuth } from "./mcp-auth-flow.js";
-import { captureOAuthAuthority, inspectAuthForUrl, invalidateAuthEntryCache, } from "./mcp-auth.js";
-import { getBearerTokenForUrl } from "./mcp-bearer-store.js";
+import { captureOAuthAuthority, inspectAuthForUrlAsync, invalidateAuthEntryCache, } from "./mcp-auth.js";
+import { getBearerTokenForUrlAsync } from "./mcp-bearer-store.js";
 import { handleSamplingRequest, registerSamplingHandler } from "./sampling-handler.js";
 import { handleElicitationRequest, handleUrlElicitation, registerElicitationHandler, } from "./elicitation-handler.js";
 import { attachTaskSession } from "./mcp-tasks.js";
@@ -1304,7 +1304,7 @@ export class McpServerManager {
             else {
                 const token = resolveBearerToken(definition)
                     ?? (definition.bearerToken === undefined && definition.bearerTokenEnv === undefined && definition.bearerTokenStore === true
-                        ? getBearerTokenForUrl(serverName, serverUrl)
+                        ? await abortable(getBearerTokenForUrlAsync(serverName, serverUrl, combineAbortSignals(this.oauthRuntime?.signal, signal)), combineAbortSignals(this.oauthRuntime?.signal, signal))
                         : undefined);
                 if (token)
                     headers["Authorization"] = `Bearer ${token}`;
@@ -1344,17 +1344,30 @@ export class McpServerManager {
             // anonymous servers provider-free unless URL-bound credentials are already
             // stored, so an unavailable credential store does not break anonymous use.
             let implicitStoredAuth;
+            // Probe failure is kept for this attempt only: a challenged anonymous
+            // attempt surfaces it rather than re-reading through a new provider.
+            let implicitProbeFailure;
             if (definition.auth === undefined && supportsOAuth(definition)) {
+                const probeSignal = combineAbortSignals(this.oauthRuntime?.signal, signal);
                 try {
-                    implicitStoredAuth = inspectAuthForUrl(serverName, serverUrl, this.authStorageOptions);
+                    implicitStoredAuth = await abortable(inspectAuthForUrlAsync(serverName, serverUrl, this.authStorageOptions, { signal: probeSignal, authority: oauthAuthority }), probeSignal);
+                    if (implicitStoredAuth.status === "unavailable")
+                        implicitProbeFailure = { error: new Error(implicitStoredAuth.message) };
                 }
-                catch {
+                catch (error) {
+                    if (probeSignal?.aborted)
+                        throw error;
                     // Implicit preflight is opportunistic; malformed records must not block
-                    // an otherwise anonymous-capable server from connecting.
+                    // an otherwise anonymous-capable server from connecting. Kept for this
+                    // attempt so a challenge surfaces it instead of re-reading.
+                    implicitProbeFailure = { error: error instanceof Error ? error : new Error(String(error)) };
                 }
             }
             const hasImplicitStoredTokens = implicitStoredAuth?.status === "present"
                 && implicitStoredAuth.entry.tokens !== undefined;
+            // The status-only probe publishes nothing, so this only drops a possibly
+            // stale cache entry (e.g. cached-absent) so the provider's single queued
+            // read observes the tokens the probe just found.
             if (hasImplicitStoredTokens)
                 invalidateAuthEntryCache(serverName);
             let authState = supportsOAuth(definition)
@@ -1474,7 +1487,9 @@ export class McpServerManager {
                 }
                 if (signal?.aborted)
                     throwIfAborted(signal);
-                if (authState.status === "implicit-deferred" && isUnauthorizedHttpError(result.error)) {
+                if (authState.status === "implicit-deferred" && (isUnauthorizedHttpError(result.error) || (result.error instanceof SseError && result.error.code === 401))) {
+                    if (implicitProbeFailure !== undefined)
+                        throw implicitProbeFailure.error;
                     authState = { status: "implicit-challenged", provider: createAuthProvider() };
                     continue;
                 }

@@ -831,11 +831,15 @@ export async function openMcpPanel(
   const { createMcpPanel } = await import("./mcp-panel.ts");
   let configChanged = false;
   const authStorageOptions = state.authStorageOptions ?? {};
-  if (findPiSignInImports(config, authStorageOptions).length > 0) {
+  let busyImports = 0;
+  if (findPiSignInImports(config, authStorageOptions, () => { busyImports++; }).length + busyImports > 0) {
     callbacks.importPiSignIns = () => {
       const imported: string[] = [];
       const failed: { server: string; error: string }[] = [];
-      for (const candidate of findPiSignInImports(config, authStorageOptions)) {
+      const candidates = findPiSignInImports(config, authStorageOptions, (candidate) => {
+        failed.push({ server: candidate.serverName, error: `Credentials for "${candidate.serverName}" are busy; retry in a moment.` });
+      });
+      for (const candidate of candidates) {
         try {
           if (importPiSignIn(candidate, authStorageOptions)) imported.push(candidate.serverName);
         } catch (error) {

@@ -8,7 +8,7 @@ import { auth as runSdkAuth, extractWWWAuthenticateParams, LATEST_PROTOCOL_VERSI
 import open from "open";
 import { getOAuthCallbackPort, McpOAuthProvider, } from "./mcp-oauth-provider.js";
 import { ensureCallbackServer, waitForCallback, cancelPendingCallback, stopCallbackServer, stopCallbackServerIfIdle, releaseCallbackServer, } from "./mcp-callback-server.js";
-import { getAuthForUrl, getAuthEntry, clearAllCredentials, clearClientInfo, clearCodeVerifier, getOAuthState, clearOAuthState, getAuthBaseDir, beginOAuthRevocation, captureOAuthAuthority, OAuthCredentialStoreError, } from "./mcp-auth.js";
+import { getAuthForUrl, getAuthForUrlAsync, getOAuthStateAsync, clearAllCredentialsAsync, getAuthEntry, clearClientInfo, clearCodeVerifier, getOAuthState, clearOAuthState, clearOAuthStateIfAsync, getAuthBaseDir, beginOAuthRevocation, captureOAuthAuthority, OAuthCredentialStoreError, } from "./mcp-auth.js";
 import { isServerDisabled } from "./types.js";
 import { formatTerminalError, interpolateEnvVars } from "./utils.js";
 import { createOAuthFetch, oauthHeaderResolver, resolveOAuthHeaders } from "./mcp-auth-fetch.js";
@@ -536,7 +536,7 @@ async function setPendingAuth(runtime, serverName, pendingAuth, oauthState, sign
     cleanupTimer.unref?.();
     state.pendingAuthCleanupTimers.set(key, cleanupTimer);
 }
-async function clearPendingAuth(runtime, serverName, oauthState, fallbackStorageOptions = {}, reason = new Error("Authorization cancelled")) {
+async function clearPendingAuth(runtime, serverName, oauthState, fallbackStorageOptions = {}, reason = new Error("Authorization cancelled"), backgroundStateCleanup = false) {
     const state = getRuntimeState(runtime);
     const key = getPendingAuthKey(serverName, fallbackStorageOptions);
     const pendingState = state.pendingAuthStates.get(key);
@@ -551,9 +551,18 @@ async function clearPendingAuth(runtime, serverName, oauthState, fallbackStorage
         if (!pendingState)
             cancelPendingCallback(stateToRelease);
         if (pendingAuth && hasOAuthAuthority(pendingAuth.authority)) {
-            const storedState = getOAuthState(serverName, authStorageOptions);
-            if (storedState === stateToRelease)
-                clearOAuthState(serverName, authStorageOptions);
+            if (backgroundStateCleanup) {
+                // Flow-local state is already detached. Persisted-state cleanup is a conditional queued job that
+                // is deliberately not awaited: shutdown / session replacement must not wait behind a Keychain prompt.
+                void clearOAuthStateIfAsync(serverName, stateToRelease, authStorageOptions, { authority: pendingAuth.authority }).catch(() => {
+                    // Best effort: a revoked flow or unavailable store leaves at most a stale state that the next flow overwrites.
+                });
+            }
+            else {
+                const storedState = getOAuthState(serverName, authStorageOptions);
+                if (storedState === stateToRelease)
+                    clearOAuthState(serverName, authStorageOptions);
+            }
         }
     }
 }
@@ -942,7 +951,7 @@ export async function getValidToken(serverName, serverUrl, options = {}) {
     const authStorageOptions = options.authStorageOptions ?? {};
     const signal = combineAbortSignals(runtime.signal, options.signal);
     throwIfAborted(signal);
-    const entry = await getAuthForUrl(serverName, serverUrl, authStorageOptions);
+    const entry = await getAuthForUrlAsync(serverName, serverUrl, authStorageOptions, { signal });
     if (!hasOAuthAuthority(authority))
         return null;
     throwIfAborted(signal);
@@ -988,7 +997,7 @@ export async function getValidToken(serverName, serverUrl, options = {}) {
                 if (result !== "AUTHORIZED") {
                     return null;
                 }
-                const refreshed = await getAuthForUrl(serverName, serverUrl, authStorageOptions);
+                const refreshed = await getAuthForUrlAsync(serverName, serverUrl, authStorageOptions, { signal });
                 authority();
                 throwIfAborted(signal);
                 return refreshed?.tokens ?? null;
@@ -1034,12 +1043,12 @@ export async function removeAuth(serverName, options = {}) {
     const releaseRevocation = beginOAuthRevocation(serverName);
     try {
         detachPendingAuthsForServer(serverName, new Error("Authorization cancelled by logout"));
-        const storedOAuthState = getOAuthState(serverName, authStorageOptions);
+        const storedOAuthState = await getOAuthStateAsync(serverName, authStorageOptions);
         if (storedOAuthState)
             cancelPendingCallback(storedOAuthState);
         await stopCallbackServerIfIdle();
         throwIfAborted(signal);
-        clearAllCredentials(serverName, authStorageOptions);
+        await clearAllCredentialsAsync(serverName, authStorageOptions);
         console.log(`MCP Auth: Removed credentials for ${serverName}`);
     }
     finally {
@@ -1097,7 +1106,7 @@ export async function shutdownOAuth(runtime = legacyRuntime) {
     for (const callbackState of Array.from(state.pendingAuthStates.values()))
         cancelPendingCallback(callbackState);
     for (const pendingAuth of Array.from(state.pendingAuths.values())) {
-        await clearPendingAuth(runtime, pendingAuth.serverName, undefined, pendingAuth.authStorageOptions);
+        await clearPendingAuth(runtime, pendingAuth.serverName, undefined, pendingAuth.authStorageOptions, undefined, true);
     }
     state.pendingAuthentications.clear();
     activeRuntimes.delete(runtime);

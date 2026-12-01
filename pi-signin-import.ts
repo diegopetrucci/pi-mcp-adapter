@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getPiMcpAuthPath, isPiMcpConfigEnabled } from "./config.ts";
 import { supportsOAuth } from "./mcp-auth-flow.ts";
-import { getAuthStorageOptions, inspectAuthForUrl, saveAuthEntry, type AuthEntry, type AuthStorageOptions, type StoredClientInfo } from "./mcp-auth.ts";
+import { getAuthStorageOptions, captureOAuthAuthority, hasPendingOAuthCredentialJobs, inspectAuthForUrl, inspectAuthForUrlAsync, OAuthCredentialStoreError, formatOAuthCredentialStoreUnavailable, saveAuthEntry, saveAuthEntryIfAbsentAsync, type AsyncAuthGuard, type AuthEntry, type AuthStorageOptions, type StoredClientInfo } from "./mcp-auth.ts";
 import { loadOnboardingState, markPiSignInImportAsked } from "./onboarding-state.ts";
 import { isServerDisabled, type McpConfig } from "./types.ts";
 import { resolveServerUrl, sanitizeTerminalText } from "./utils.ts";
@@ -90,19 +90,39 @@ function matchPiSignIns(config: McpConfig, authStorageOptions: AuthStorageOption
 }
 
 /** Servers that can import Pi's sign-in now: matched in Pi's file, with no adapter credentials for that URL. */
-export function findPiSignInImports(config: McpConfig, authStorageOptions: AuthStorageOptions): PiSignInImport[] {
+export function findPiSignInImports(config: McpConfig, authStorageOptions: AuthStorageOptions, onBusy?: (candidate: PiSignInImport) => void): PiSignInImport[] {
   return matchPiSignIns(config, authStorageOptions)
+    .filter((candidate) => {
+      // The sync inspect below reads the native store; never do that behind a queued credential job.
+      if (!hasPendingOAuthCredentialJobs(candidate.serverName)) return true;
+      onBusy?.(candidate);
+      return false;
+    })
     .filter((candidate) => inspectAuthForUrl(candidate.serverName, candidate.serverUrl, authStorageOptions).status === "absent");
 }
 
 /** Saves Pi's sign-in; returns false, saving nothing, when adapter credentials for the URL exist by now. */
 export function importPiSignIn(candidate: PiSignInImport, authStorageOptions: AuthStorageOptions): boolean {
+  // The sync path cannot wait on the credential queue; refuse rather than interleave with a queued job.
+  if (hasPendingOAuthCredentialJobs(candidate.serverName)) {
+    throw new Error(`Credentials for "${candidate.serverName}" are busy; retry in a moment.`);
+  }
   // Checked again at save time: another session can sign in while the prompt waits.
   const current = inspectAuthForUrl(candidate.serverName, candidate.serverUrl, authStorageOptions);
   if (current.status === "unavailable") throw new Error(current.message);
   if (current.status === "present") return false;
   saveAuthEntry(candidate.serverName, candidate.entry, candidate.serverUrl, authStorageOptions);
   return true;
+}
+
+/** Queued twin of importPiSignIn: the absent-check and the save are one credential job, so nothing can interleave. */
+async function importPiSignInAsync(candidate: PiSignInImport, authStorageOptions: AuthStorageOptions, guard: AsyncAuthGuard): Promise<boolean> {
+  try {
+    return await saveAuthEntryIfAbsentAsync(candidate.serverName, candidate.entry, candidate.serverUrl, authStorageOptions, guard);
+  } catch (error) {
+    if (error instanceof OAuthCredentialStoreError) throw new Error(formatOAuthCredentialStoreUnavailable(error));
+    throw error;
+  }
 }
 
 /**
@@ -121,12 +141,22 @@ export async function offerPiSignInImports(
   if (!ctx.hasUI || signal?.aborted || !isCurrent()) return;
   const authStorageOptions = getAuthStorageOptions(config.settings?.oauthDir, ctx.cwd, config.settings?.oauthCredentialStore);
   const asked = loadOnboardingState().piSignInImportsAsked ?? [];
-  const candidates = matchPiSignIns(config, authStorageOptions)
-    .filter((candidate) => !asked.some((entry) => entry.server === candidate.serverName && entry.url === candidate.url))
-    .filter((candidate) => inspectAuthForUrl(candidate.serverName, candidate.serverUrl, authStorageOptions).status === "absent");
+  const candidates: PiSignInImport[] = [];
+  for (const candidate of matchPiSignIns(config, authStorageOptions)) {
+    if (asked.some((entry) => entry.server === candidate.serverName && entry.url === candidate.url)) continue;
+    if (signal?.aborted || !isCurrent()) return;
+    if ((await inspectAuthForUrlAsync(candidate.serverName, candidate.serverUrl, authStorageOptions, { signal })).status === "absent") candidates.push(candidate);
+  }
   for (const candidate of candidates) {
     if (signal?.aborted || !isCurrent()) return;
     const name = sanitizeTerminalText(candidate.serverName);
+    // Captured before the prompt: a logout or session replacement while it is open revokes the import.
+    let authority: ReturnType<typeof captureOAuthAuthority>;
+    try {
+      authority = captureOAuthAuthority(candidate.serverName);
+    } catch {
+      continue;
+    }
     let choice: string | undefined;
     try {
       if (signal?.aborted || !isCurrent()) return;
@@ -151,7 +181,13 @@ export async function offerPiSignInImports(
     }
     try {
       if (signal?.aborted || !isCurrent()) return;
-      const imported = importPiSignIn(candidate, authStorageOptions);
+      const imported = await importPiSignInAsync(candidate, authStorageOptions, {
+        signal,
+        authority: () => {
+          authority();
+          if (!isCurrent()) throw new Error("Session is no longer current");
+        },
+      });
       if (signal?.aborted || !isCurrent()) return;
       markPiSignInImportAsked(candidate.serverName, candidate.url);
       if (!isCurrent()) return;

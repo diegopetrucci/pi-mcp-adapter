@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   BearerCredentialStoreError,
   getBearerTokenForUrl,
+  getBearerTokenForUrlAsync,
   getTestBearerTokenStoreEntries,
   inspectBearerTokenForUrl,
   removeBearerToken,
@@ -36,6 +37,16 @@ describe("bearer token credential store", () => {
     process.env.PI_MCP_ADAPTER_TEST_AUTH_STORE = "memory";
     resetTestBearerTokenStore();
     resetTestAuthSecretStore();
+  });
+
+  it("async read matches the sync read for chunked, mismatched and unavailable stores", async () => {
+    const token = "t".repeat(3500);
+    saveBearerTokenForUrl("srv", token, "https://a.test/mcp");
+    expect(await getBearerTokenForUrlAsync("srv", "https://a.test/mcp")).toBe(token);
+    expect(await getBearerTokenForUrlAsync("srv", "https://b.test/mcp")).toBeUndefined();
+    expect(await getBearerTokenForUrlAsync("other", "https://a.test/mcp")).toBeUndefined();
+    process.env.PI_MCP_ADAPTER_TEST_AUTH_STORE = "unavailable";
+    await expect(getBearerTokenForUrlAsync("srv", "https://a.test/mcp")).rejects.toBeInstanceOf(BearerCredentialStoreError);
   });
 
   afterEach(() => {

@@ -16,6 +16,8 @@ import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, open
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { getAgentPath } from "./agent-dir.js";
+import { runSubprocessAsync } from "./async-subprocess.js";
+import { hasPendingKeyringJobs, runKeyringJob, runKeyringOperation } from "./keyring-queue.js";
 import { resolveConfiguredOAuthDir } from "./config.js";
 const require = createRequire(import.meta.url);
 const AUTH_SECRET_SERVICE = 'pi-mcp-adapter.oauth';
@@ -121,10 +123,26 @@ function authSecretStoreLabel(store) {
     return store.kind === 'encrypted-file' ? 'encrypted OAuth credential file store' : 'OS secure credential store';
 }
 let KeyringEntryClass;
+let AsyncKeyringEntryClass;
 const keyringEntries = new Map();
 const memoryAuthEntries = new Map();
 let testAuthSecretStoreReadCount = 0;
 const authEntryCache = new Map();
+/**
+ * Per-server generation for events that happen OUTSIDE the credential job queue
+ * (sync writers, cache invalidation, test resets). An async read job that started
+ * before such an event does not publish its result to the cache. Ordering among
+ * queued jobs is guaranteed by the queue itself, not by this counter.
+ */
+const mutationGenerations = new Map();
+let globalMutationEpoch = 0;
+function getMutationGeneration(serverName) {
+    return (mutationGenerations.get(serverName) ?? 0) + globalMutationEpoch;
+}
+function bumpMutationGeneration(serverName) {
+    mutationGenerations.set(serverName, (mutationGenerations.get(serverName) ?? 0) + 1);
+    return getMutationGeneration(serverName);
+}
 function isAuthEntryCacheEnabled() {
     return process.env[AUTH_CACHE_DISABLED_ENV] !== '1';
 }
@@ -222,6 +240,7 @@ const keyRevokedAuthSecretStore = {
     },
 };
 export function resetTestAuthSecretStore() {
+    globalMutationEpoch++;
     memoryAuthEntries.clear();
     authEntryCache.clear();
     keyringEntries.clear();
@@ -233,6 +252,7 @@ export function setTestKeyringEntryClass(entryClass) {
     KeyringEntryClass = entryClass;
 }
 export function resetAuthEntryCache() {
+    globalMutationEpoch++;
     authEntryCache.clear();
 }
 export function getTestAuthSecretStoreReadCount() {
@@ -387,6 +407,109 @@ function getAuthSecretStore(options = {}) {
         return keyRevokedAuthSecretStore;
     return keyringAuthSecretStore;
 }
+/** Only these PI_MCP_ADAPTER_TEST_AUTH_STORE values select a sync test store; any other value uses the native async store. */
+const TEST_AUTH_STORE_MODES = new Set(['memory', 'sizelimited', 'writefailing', 'unavailable', 'keyrevoked']);
+function wrapSyncAuthStoreRaw(store) {
+    return {
+        ...(store.kind ? { kind: store.kind } : {}),
+        read: async (account) => store.read(account),
+        write: async (account, payload) => store.write(account, payload),
+        remove: async (account) => store.remove(account),
+    };
+}
+function getAsyncKeyringEntry(account) {
+    try {
+        AsyncKeyringEntryClass ??= loadAsyncKeyringEntryClass();
+        return new AsyncKeyringEntryClass(AUTH_SECRET_SERVICE, account);
+    }
+    catch (error) {
+        throw new Error('OAuth secure credential storage is unavailable. Configure the OS credential store and retry authentication.', { cause: error });
+    }
+}
+const rawAsyncKeyringAuthStore = {
+    read: async (account) => (await getAsyncKeyringEntry(account).getPassword()) ?? undefined,
+    write: (account, payload) => getAsyncKeyringEntry(account).setPassword(payload),
+    remove: async (account) => { await getAsyncKeyringEntry(account).deleteCredential(); },
+};
+function getAuthStoreLane(options) {
+    return options?.credentialStore === 'encrypted-file' ? 'encrypted-file' : 'native';
+}
+/** Selects the unqueued async primitives. Unknown test-store values never reach the sync Entry. */
+function getRawAsyncAuthStore(options = {}) {
+    if (options.credentialStore === 'encrypted-file')
+        return wrapSyncAuthStoreRaw(createEncryptedFileAuthSecretStore());
+    const mode = process.env[TEST_AUTH_STORE_ENV];
+    if (mode !== undefined && TEST_AUTH_STORE_MODES.has(mode))
+        return wrapSyncAuthStoreRaw(getAuthSecretStore(options));
+    return rawAsyncKeyringAuthStore;
+}
+const getRawLinuxRecoveryAuthStore = () => ({
+    read: async (account) => {
+        const response = await runLinuxKeyringRecoveryOperationAsync('read', account);
+        return response.ok && response.found === true ? response.value : undefined;
+    },
+    write: async (account, payload) => { await runLinuxKeyringRecoveryOperationAsync('write', account, payload); },
+    remove: async (account) => { await runLinuxKeyringRecoveryOperationAsync('remove', account); },
+});
+/**
+ * Per-primitive Linux KeyRevoked recovery, mirroring the sync read/write/remove
+ * fallback. Runs inside a job, so the recovery helper is already serialized.
+ */
+function withRawRecovery(store, options) {
+    if (options?.credentialStore === 'encrypted-file')
+        return store;
+    const recover = async (run) => {
+        try {
+            return await run(store);
+        }
+        catch (error) {
+            if (!shouldAttemptLinuxKeyringRecovery(error))
+                throw error;
+            return await run(getRawLinuxRecoveryAuthStore());
+        }
+    };
+    return {
+        read: account => recover(s => s.read(account)),
+        write: (account, payload) => recover(s => s.write(account, payload)),
+        remove: account => recover(s => s.remove(account)),
+    };
+}
+/**
+ * Standalone async store where each call is one queued job (shared native lane,
+ * or the encrypted-file lane). Linux recovery is not applied here.
+ */
+export function getAsyncAuthSecretStore(options = {}) {
+    const raw = getRawAsyncAuthStore(options);
+    const lane = getAuthStoreLane(options);
+    return {
+        ...(raw.kind ? { kind: raw.kind } : {}),
+        read: (account, signal) => runKeyringOperation(() => raw.read(account), signal, lane),
+        write: (account, payload, signal) => runKeyringOperation(() => raw.write(account, payload), signal, lane),
+        remove: (account, signal) => runKeyringOperation(() => raw.remove(account), signal, lane),
+    };
+}
+/** Install a fake native AsyncEntry for OAuth storage tests without opening a real keyring. */
+export function setTestAsyncKeyringEntryClass(entryClass) {
+    AsyncKeyringEntryClass = entryClass;
+}
+function loadAsyncKeyringEntryClass(keyringRequire = require, platform = process.platform, arch = process.arch) {
+    try {
+        return keyringRequire('@napi-rs/keyring').AsyncEntry;
+    }
+    catch (loaderError) {
+        try {
+            return loadKeyringNativeBindingFallback(keyringRequire, platform, arch).AsyncEntry;
+        }
+        catch (fallbackError) {
+            throw new Error(`Failed to load @napi-rs/keyring; absolute-path native binding fallback also failed: ${formatErrorMessage(fallbackError)}`, {
+                cause: loaderError,
+            });
+        }
+    }
+}
+export function loadTestAsyncKeyringEntryClass(keyringRequire, platform, arch) {
+    return loadAsyncKeyringEntryClass(keyringRequire, platform, arch);
+}
 function getKeyringEntry(account) {
     try {
         KeyringEntryClass ??= loadKeyringEntryClass();
@@ -475,7 +598,7 @@ function shouldAttemptLinuxKeyringRecovery(error) {
     return isLinuxKeyringRecoveryEnabled()
         && causeChainContains(error, /key\s*(?:has been\s*)?revoked|keyrevoked/i);
 }
-function runLinuxKeyringRecoveryOperation(operation, account, payload) {
+function buildLinuxKeyringRecoveryCommand(operation, account, payload) {
     const keyctl = process.env[KEYRING_RECOVERY_KEYCTL_ENV]?.trim() || 'keyctl';
     const node = process.env[KEYRING_RECOVERY_NODE_ENV]?.trim() || 'node';
     // Compiled into dist/ for the CLI, where the helper sits one level up.
@@ -483,13 +606,9 @@ function runLinuxKeyringRecoveryOperation(operation, account, payload) {
     const helper = process.env[KEYRING_RECOVERY_HELPER_ENV]?.trim()
         || fileURLToPath(existsSync(adjacentHelper) ? adjacentHelper : new URL('../mcp-keyring-helper.cjs', import.meta.url));
     const request = JSON.stringify({ operation, service: AUTH_SECRET_SERVICE, account, payload });
-    const result = spawnSync(keyctl, ['session', '-', node, helper], {
-        input: `${request}\n`,
-        encoding: 'utf8',
-        maxBuffer: 1024 * 1024,
-        timeout: KEYRING_RECOVERY_TIMEOUT_MS,
-        windowsHide: true,
-    });
+    return { keyctl, args: ['session', '-', node, helper], input: `${request}\n` };
+}
+function parseLinuxKeyringRecoveryResult(operation, result) {
     if (result.error) {
         throw new Error(`Linux keyring recovery helper could not start: ${result.error.message}`, { cause: result.error });
     }
@@ -514,6 +633,23 @@ function runLinuxKeyringRecoveryOperation(operation, account, payload) {
         throw new Error('Linux keyring recovery helper returned an invalid read response');
     }
     return typedResponse;
+}
+function runLinuxKeyringRecoveryOperation(operation, account, payload) {
+    const { keyctl, args, input } = buildLinuxKeyringRecoveryCommand(operation, account, payload);
+    const result = spawnSync(keyctl, args, {
+        input,
+        encoding: 'utf8',
+        maxBuffer: 1024 * 1024,
+        timeout: KEYRING_RECOVERY_TIMEOUT_MS,
+        windowsHide: true,
+    });
+    return parseLinuxKeyringRecoveryResult(operation, result);
+}
+/** Async twin used inside keyring jobs: the event loop stays free while the helper runs. */
+async function runLinuxKeyringRecoveryOperationAsync(operation, account, payload) {
+    const { keyctl, args, input } = buildLinuxKeyringRecoveryCommand(operation, account, payload);
+    const result = await runSubprocessAsync(keyctl, args, { input, timeout: KEYRING_RECOVERY_TIMEOUT_MS, maxBuffer: 1024 * 1024 });
+    return parseLinuxKeyringRecoveryResult(operation, result);
 }
 const linuxKeyringRecoveryAuthSecretStore = {
     read(account) {
@@ -707,7 +843,7 @@ function readExistingChunkManifest(store, serverName, account) {
         return payload === undefined ? undefined : readChunkManifestFromPayload(serverName, payload, authSecretStoreLabel(store));
     }
     catch {
-        return undefined;
+        return 'unknown'; // a failed read is not proof the old root is absent
     }
 }
 function removeChunkPayloads(store, account, manifest) {
@@ -751,19 +887,65 @@ function createChunkManifest(payload, chunkCount) {
         chunkDigest: getAuthEntryChunkDigest(payload),
     };
 }
+/** Chunk plan shared by the sync and async writers: chunks + manifest only when this store needs them. */
+function planAuthPayloadWrite(store, payload) {
+    if (!shouldChunkAuthPayload(store, payload))
+        return {};
+    const chunks = splitAuthPayload(payload);
+    return { chunks, manifest: createChunkManifest(payload, chunks.length) };
+}
+/** Old chunks that become unreferenced once the root points at `next`. Never the same digest. */
+function staleChunkManifest(previous, next) {
+    return previous && previous !== 'unknown' && previous.chunkDigest !== next?.chunkDigest ? previous : undefined;
+}
+/** New chunks that are safe to delete when the root was never switched to them. Never the previous root's digest. */
+function abandonedChunkManifest(previous, next) {
+    // Unknown previous root: its chunks may share the candidate digest, so never delete.
+    if (previous === 'unknown')
+        return undefined;
+    return next && next.chunkDigest !== previous?.chunkDigest ? next : undefined;
+}
+/** Join chunk payloads and verify them against the manifest digest. */
+function joinVerifiedChunks(parts, manifest) {
+    const payload = parts.join('');
+    if (getAuthEntryChunkDigest(payload) !== manifest.chunkDigest) {
+        throw new Error('OAuth credential chunk integrity check failed');
+    }
+    return payload;
+}
+/** Pure patches shared by sync updaters and async job updaters. A URL change drops every other credential. */
+function applyTokensUpdate(entry, tokens, serverUrl) {
+    if (serverUrl && entry.serverUrl !== serverUrl) {
+        delete entry.clientInfo;
+        delete entry.codeVerifier;
+        delete entry.oauthState;
+    }
+    entry.tokens = tokens;
+    if (serverUrl)
+        entry.serverUrl = serverUrl;
+    return entry;
+}
+function applyClientInfoUpdate(entry, clientInfo, serverUrl) {
+    if (serverUrl && entry.serverUrl !== serverUrl) {
+        delete entry.tokens;
+        delete entry.codeVerifier;
+        delete entry.oauthState;
+    }
+    entry.clientInfo = clientInfo;
+    if (serverUrl)
+        entry.serverUrl = serverUrl;
+    return entry;
+}
 function readChunkedAuthEntry(store, serverName, account, manifest) {
     let payload;
     try {
-        payload = getAuthEntryChunkAccounts(account, manifest).map((chunkAccount) => {
+        payload = joinVerifiedChunks(getAuthEntryChunkAccounts(account, manifest).map((chunkAccount) => {
             const chunk = store.read(chunkAccount);
             if (chunk === undefined) {
                 throw new Error(`Missing OAuth credential chunk ${chunkAccount} for ${serverName}`);
             }
             return chunk;
-        }).join('');
-        if (getAuthEntryChunkDigest(payload) !== manifest.chunkDigest) {
-            throw new Error('OAuth credential chunk integrity check failed');
-        }
+        }), manifest);
     }
     catch (error) {
         throw new OAuthCredentialStoreError(`Failed to read OAuth credentials for ${serverName} from the ${authSecretStoreLabel(store)}`, 'read', error);
@@ -799,25 +981,26 @@ function writeSecureAuthEntryToStore(store, serverName, entry) {
     const account = getAuthEntryAccount(serverName);
     const payload = JSON.stringify(entry);
     const previousManifest = readExistingChunkManifest(store, serverName, account);
-    const chunks = shouldChunkAuthPayload(store, payload) ? splitAuthPayload(payload) : undefined;
-    const manifest = chunks ? createChunkManifest(payload, chunks.length) : undefined;
+    const { chunks, manifest } = planAuthPayloadWrite(store, payload);
+    let rootAttempted = false;
     try {
         if (manifest && chunks) {
             for (const [index, chunk] of chunks.entries()) {
                 store.write(getAuthEntryChunkAccount(account, manifest, index), chunk);
             }
+            rootAttempted = true;
             store.write(account, JSON.stringify(manifest));
         }
         else {
             // Compact: multiline secrets corrupt gnome-keyring plaintext (GKeyFile) collections.
+            rootAttempted = true;
             store.write(account, payload);
         }
-        if (previousManifest?.chunkDigest !== manifest?.chunkDigest) {
-            tryRemoveChunkPayloads(store, account, previousManifest);
-        }
+        tryRemoveChunkPayloads(store, account, staleChunkManifest(previousManifest, manifest));
     }
     catch (error) {
-        tryRemoveChunkPayloads(store, account, manifest);
+        if (!rootAttempted)
+            tryRemoveChunkPayloads(store, account, abandonedChunkManifest(previousManifest, manifest));
         throw new OAuthCredentialStoreError(`Failed to write OAuth credentials for ${serverName} to the ${authSecretStoreLabel(store)}`, 'write', error, store.kind);
     }
 }
@@ -853,6 +1036,7 @@ function writeSecureAuthEntry(serverName, entry, options) {
             throw error;
         writeSecureAuthEntryToStore(linuxKeyringRecoveryAuthSecretStore, serverName, entry);
     }
+    bumpMutationGeneration(serverName);
     publishAuthEntryToCache(serverName, JSON.stringify(entry), options);
 }
 /**
@@ -995,6 +1179,7 @@ export function removeAuthEntry(serverName, options) {
             throw error;
         removeAuthEntryFromStore(linuxKeyringRecoveryAuthSecretStore, serverName);
     }
+    bumpMutationGeneration(serverName);
     evictAuthEntryCache(serverName, options);
     if (options?.credentialStore !== 'encrypted-file')
         removeLegacyAuthEntry(serverName, options);
@@ -1014,6 +1199,7 @@ function evictAuthEntryCache(serverName, options = {}) {
  * Forget a cached entry so the next ordinary read reloads secure storage.
  */
 export function invalidateAuthEntryCache(serverName) {
+    bumpMutationGeneration(serverName);
     evictAuthEntryCache(serverName);
     evictAuthEntryCache(serverName, { credentialStore: 'encrypted-file' });
 }
@@ -1021,26 +1207,14 @@ export function invalidateAuthEntryCache(serverName) {
  * Update tokens for a server.
  */
 export function updateTokens(serverName, tokens, serverUrl, options) {
-    const entry = getAuthEntry(serverName, options) ?? {};
-    if (serverUrl && entry.serverUrl !== serverUrl) {
-        delete entry.clientInfo;
-        delete entry.codeVerifier;
-        delete entry.oauthState;
-    }
-    entry.tokens = tokens;
+    const entry = applyTokensUpdate(getAuthEntry(serverName, options) ?? {}, tokens, serverUrl);
     saveAuthEntry(serverName, entry, serverUrl, options);
 }
 /**
  * Update client info for a server.
  */
 export function updateClientInfo(serverName, clientInfo, serverUrl, options) {
-    const entry = getAuthEntry(serverName, options) ?? {};
-    if (serverUrl && entry.serverUrl !== serverUrl) {
-        delete entry.tokens;
-        delete entry.codeVerifier;
-        delete entry.oauthState;
-    }
-    entry.clientInfo = clientInfo;
+    const entry = applyClientInfoUpdate(getAuthEntry(serverName, options) ?? {}, clientInfo, serverUrl);
     saveAuthEntry(serverName, entry, serverUrl, options);
 }
 /**
@@ -1140,5 +1314,434 @@ export function clearTokens(serverName, options) {
         delete entry.tokens;
         saveAuthEntry(serverName, entry, undefined, options);
     }
+}
+/** The root credential was removed but stale chunk entries could not be (orphans only; no live manifest references them). */
+export class OAuthCredentialCleanupError extends OAuthCredentialStoreError {
+    constructor(message, cause, backend) {
+        super(message, 'remove', cause, backend);
+        this.name = 'OAuthCredentialCleanupError';
+    }
+}
+/** An out-of-queue event invalidated the state a job read; the job re-reads and re-applies (bounded). */
+class StaleGenerationError extends Error {
+    constructor() {
+        super('OAuth credential state changed during the operation');
+        this.name = 'StaleGenerationError';
+    }
+}
+const MAX_STALE_GENERATION_ATTEMPTS = 3;
+function runCredentialJob(serverName, options, guard, kind, body) {
+    const check = () => {
+        guard.signal?.throwIfAborted();
+        guard.authority?.();
+    };
+    return runKeyringJob({ lane: getAuthStoreLane(options), key: serverName, mutates: kind === 'mutate', signal: guard.signal, preflight: check, earlyReject: kind === 'read' }, async () => {
+        const ctx = {
+            store: withRawRecovery(getRawAsyncAuthStore(options), options),
+            generation: getMutationGeneration(serverName),
+            check,
+            assertFresh: () => {
+                check();
+                if (getMutationGeneration(serverName) !== ctx.generation)
+                    throw new StaleGenerationError();
+            },
+        };
+        // StaleGenerationError is only thrown before a job's first write, so a retry
+        // re-reads and re-applies the updater against the newer state. Bounded.
+        for (let attempt = 1;; attempt++) {
+            ctx.generation = getMutationGeneration(serverName);
+            try {
+                return await body(ctx);
+            }
+            catch (error) {
+                if (!(error instanceof StaleGenerationError))
+                    throw error;
+                if (attempt >= MAX_STALE_GENERATION_ATTEMPTS)
+                    throw error;
+            }
+        }
+    });
+}
+/** True while credential jobs for the server are queued or in flight (panel busy guard). */
+export function hasPendingOAuthCredentialJobs(serverName) {
+    return hasPendingKeyringJobs(serverName);
+}
+function safeEvictAuthEntryCache(serverName, options) {
+    try {
+        evictAuthEntryCache(serverName, options);
+    }
+    catch { /* key problems already surface from the store operation */ }
+}
+async function readExistingChunkManifestAsync(store, serverName, account) {
+    try {
+        const payload = await store.read(account);
+        return payload === undefined ? undefined : readChunkManifestFromPayload(serverName, payload, authSecretStoreLabel(store));
+    }
+    catch {
+        return 'unknown'; // a failed read is not proof the old root is absent
+    }
+}
+/** Best-effort chunk removal; returns the first failure instead of throwing. */
+async function removeChunkPayloadsAsync(store, account, manifest) {
+    if (!manifest)
+        return undefined;
+    let failure;
+    for (const chunkAccount of getAuthEntryChunkAccounts(account, manifest)) {
+        try {
+            await store.remove(chunkAccount);
+        }
+        catch (error) {
+            failure ??= error;
+        }
+    }
+    return failure;
+}
+async function readChunkedAuthEntryAsync(store, serverName, account, manifest) {
+    let payload;
+    try {
+        const parts = [];
+        for (const chunkAccount of getAuthEntryChunkAccounts(account, manifest)) {
+            const chunk = await store.read(chunkAccount);
+            if (chunk === undefined)
+                throw new Error(`Missing OAuth credential chunk ${chunkAccount} for ${serverName}`);
+            parts.push(chunk);
+        }
+        payload = joinVerifiedChunks(parts, manifest);
+    }
+    catch (error) {
+        throw new OAuthCredentialStoreError(`Failed to read OAuth credentials for ${serverName} from the ${authSecretStoreLabel(store)}`, 'read', error);
+    }
+    return parseAuthEntryPayload(serverName, payload, `${authSecretStoreLabel(store)} chunks`);
+}
+/**
+ * Chunk-safe write: new chunks first, then the root; chunks referenced by the
+ * previous root are only removed after the new root is live and never when the
+ * digest is unchanged. If the root write itself fails (outcome unknown) the new
+ * chunks are left as orphans rather than risking a live manifest with missing chunks.
+ */
+async function writeSecureAuthEntryToStoreAsync(store, serverName, entry, beforeFirstWrite) {
+    const account = getAuthEntryAccount(serverName);
+    const payload = JSON.stringify(entry);
+    const previousManifest = await readExistingChunkManifestAsync(store, serverName, account);
+    const { chunks, manifest } = planAuthPayloadWrite(store, payload);
+    // After the last preparatory await: generation/authority may have changed meanwhile.
+    beforeFirstWrite?.();
+    let rootAttempted = false;
+    try {
+        if (manifest && chunks) {
+            for (const [index, chunk] of chunks.entries()) {
+                await store.write(getAuthEntryChunkAccount(account, manifest, index), chunk);
+            }
+            rootAttempted = true;
+            await store.write(account, JSON.stringify(manifest));
+        }
+        else {
+            rootAttempted = true;
+            await store.write(account, payload);
+        }
+    }
+    catch (error) {
+        if (!rootAttempted)
+            await removeChunkPayloadsAsync(store, account, abandonedChunkManifest(previousManifest, manifest));
+        throw new OAuthCredentialStoreError(`Failed to write OAuth credentials for ${serverName} to the ${authSecretStoreLabel(store)}`, 'write', error, store.kind);
+    }
+    // The new root is live; stale chunk cleanup failures only leave orphans.
+    await removeChunkPayloadsAsync(store, account, staleChunkManifest(previousManifest, manifest));
+}
+/** Async port of readAuthEntryFromStore. statusOnly: no legacy deletion, no migration. */
+async function loadAuthEntryAsync(ctx, serverName, options, statusOnly) {
+    const { store } = ctx;
+    const account = getAuthEntryAccount(serverName);
+    let payload;
+    try {
+        payload = await store.read(account);
+    }
+    catch (error) {
+        throw new OAuthCredentialStoreError(`Failed to read OAuth credentials for ${serverName} from the ${authSecretStoreLabel(store)}`, 'read', error, store.kind);
+    }
+    if (payload !== undefined) {
+        const manifest = store.kind === 'encrypted-file'
+            ? undefined
+            : readChunkManifestFromPayload(serverName, payload, authSecretStoreLabel(store));
+        const entry = manifest
+            ? await readChunkedAuthEntryAsync(store, serverName, account, manifest)
+            : parseAuthEntryPayload(serverName, payload, authSecretStoreLabel(store));
+        if (statusOnly)
+            return entry;
+        ctx.assertFresh();
+        if (store.kind !== 'encrypted-file')
+            removeLegacyAuthEntry(serverName, options);
+        if (manifest && !shouldChunkAuthPayload(store, JSON.stringify(entry))) {
+            await guardedStoreWriteAsync(ctx, serverName, entry, options);
+        }
+        return entry;
+    }
+    if (store.kind === 'encrypted-file')
+        return undefined;
+    const legacyEntry = readLegacyAuthEntry(serverName, options);
+    if (!legacyEntry)
+        return undefined;
+    if (statusOnly)
+        return legacyEntry;
+    ctx.assertFresh();
+    await guardedStoreWriteAsync(ctx, serverName, legacyEntry, options);
+    removeLegacyAuthEntry(serverName, options);
+    return legacyEntry;
+}
+async function readAuthEntryInJob(ctx, serverName, options, statusOnly) {
+    const cacheable = !statusOnly && isAuthEntryCacheEnabled();
+    const cacheKey = authEntryCacheKey(serverName, options);
+    // Inside the lane the cache already reflects every mutation ordered before us.
+    if (cacheable && authEntryCache.has(cacheKey))
+        return cloneAuthEntry(authEntryCache.get(cacheKey));
+    const entry = await loadAuthEntryAsync(ctx, serverName, options, statusOnly);
+    // Revoked/aborted: publish neither stale presence nor stale absence.
+    ctx.check();
+    if (cacheable && getMutationGeneration(serverName) === ctx.generation)
+        authEntryCache.set(cacheKey, cloneAuthEntry(entry));
+    return entry;
+}
+/**
+ * Store write shared by saves and read-triggered migrations. Vetoed before it
+ * starts: cache untouched. Failed after starting, or settled across a generation
+ * change: the cache is evicted (outcome unknown / stale).
+ */
+async function guardedStoreWriteAsync(ctx, serverName, entry, options) {
+    ctx.assertFresh(); // authority/generation before the first side effect
+    let started = false;
+    try {
+        await writeSecureAuthEntryToStoreAsync(ctx.store, serverName, entry, () => { ctx.assertFresh(); started = true; });
+    }
+    catch (error) {
+        if (!started)
+            throw error; // stale/revoked before any write: nothing changed, keep the cache
+        safeEvictAuthEntryCache(serverName, options); // outcome unknown: never keep a stale cache
+        throw error;
+    }
+    if (getMutationGeneration(serverName) !== ctx.generation)
+        safeEvictAuthEntryCache(serverName, options);
+}
+async function commitAuthEntryInJob(ctx, serverName, entry, options) {
+    await guardedStoreWriteAsync(ctx, serverName, entry, options);
+    if (getMutationGeneration(serverName) === ctx.generation)
+        publishAuthEntryToCache(serverName, JSON.stringify(entry), options);
+    else
+        safeEvictAuthEntryCache(serverName, options);
+    if (options?.credentialStore !== 'encrypted-file')
+        removeLegacyAuthEntry(serverName, options);
+}
+/**
+ * Conditional read-modify-write. `updater` runs inside the job on the freshest
+ * entry (cache-aware, may migrate legacy) and returns the entry to persist
+ * (omit `next` to skip the write) plus the value handed back to the caller.
+ */
+function updateAuthEntryAsync(serverName, options, guard, updater, needsCurrent = true, freshRead = false) {
+    return runCredentialJob(serverName, options, guard ?? {}, 'mutate', async (ctx) => {
+        const current = needsCurrent ? await readAuthEntryInJob(ctx, serverName, options, freshRead) : undefined;
+        if (needsCurrent)
+            ctx.assertFresh(); // the read must still be current before it feeds a mutation
+        const { next, result } = updater(current);
+        if (next)
+            await commitAuthEntryInJob(ctx, serverName, next, options);
+        ctx.check(); // a revoked/aborted caller must not use the result
+        return result;
+    });
+}
+/**
+ * Async twin of getAuthEntry. A cache hit is served without queueing only while
+ * no mutation for the server is queued or running; otherwise the read is ordered
+ * behind it. `migrateLegacy: false` is a fresh, status-only read: it bypasses and
+ * never publishes to the cache and never migrates or deletes legacy entries.
+ */
+export async function getAuthEntryAsync(serverName, options, guard = {}, behavior = {}) {
+    guard.signal?.throwIfAborted();
+    guard.authority?.();
+    const statusOnly = behavior.migrateLegacy === false;
+    if (!statusOnly && isAuthEntryCacheEnabled() && !hasPendingKeyringJobs(serverName, { mutationsOnly: true })) {
+        const cacheKey = authEntryCacheKey(serverName, options);
+        if (authEntryCache.has(cacheKey))
+            return cloneAuthEntry(authEntryCache.get(cacheKey));
+    }
+    return runCredentialJob(serverName, options, guard, 'read', ctx => readAuthEntryInJob(ctx, serverName, options, statusOnly));
+}
+/** Async twin of getAuthForUrl (URL-checked read). */
+export async function getAuthForUrlAsync(serverName, serverUrl, options, guard) {
+    const entry = await getAuthEntryAsync(serverName, options, guard);
+    if (!entry?.serverUrl || entry.serverUrl !== serverUrl)
+        return undefined;
+    return entry;
+}
+/** Async twin of inspectAuthForUrl: fresh, status-only, never migrates, deletes legacy files or publishes to the cache. */
+export async function inspectAuthForUrlAsync(serverName, serverUrl, options, guard) {
+    try {
+        const entry = await getAuthEntryAsync(serverName, options, guard, { migrateLegacy: false });
+        if (!entry?.serverUrl || entry.serverUrl !== serverUrl)
+            return { status: 'absent' };
+        return { status: 'present', entry };
+    }
+    catch (error) {
+        if (!(error instanceof OAuthCredentialStoreError))
+            throw error;
+        return { status: 'unavailable', message: formatOAuthCredentialStoreUnavailable(error) };
+    }
+}
+/** Async getOAuthState. */
+export async function getOAuthStateAsync(serverName, options, guard) {
+    return (await getAuthEntryAsync(serverName, options, guard))?.oauthState;
+}
+/** Async twin of saveAuthEntry: replaces the whole entry as one job (no read). */
+export function saveAuthEntryAsync(serverName, entry, serverUrl, options, guard) {
+    if (serverUrl)
+        entry.serverUrl = serverUrl;
+    return updateAuthEntryAsync(serverName, options, guard, () => ({ next: entry, result: undefined }), false);
+}
+/**
+ * Check-and-save as ONE job: saves `entry` only if no credentials for `serverUrl`
+ * exist when the job runs. Returns false (nothing written) when they do.
+ * Store failures reject with OAuthCredentialStoreError.
+ */
+export function saveAuthEntryIfAbsentAsync(serverName, entry, serverUrl, options, guard) {
+    return updateAuthEntryAsync(serverName, options, guard, (current) => {
+        if (current?.serverUrl === serverUrl)
+            return { result: false };
+        return { next: { ...entry, serverUrl }, result: true };
+    }, true, true); // fresh, non-migrating, non-publishing read: another process may have signed in since any cached absence
+}
+/** Async twin of updateTokens (read-modify-write inside one job). */
+export function updateTokensAsync(serverName, tokens, serverUrl, options, guard) {
+    return updateAuthEntryAsync(serverName, options, guard, current => ({ next: applyTokensUpdate(current ?? {}, tokens, serverUrl), result: undefined }));
+}
+/** Async twin of updateClientInfo (read-modify-write inside one job). */
+export function updateClientInfoAsync(serverName, clientInfo, serverUrl, options, guard) {
+    return updateAuthEntryAsync(serverName, options, guard, current => ({ next: applyClientInfoUpdate(current ?? {}, clientInfo, serverUrl), result: undefined }));
+}
+/** Conditional clear of the persisted OAuth state: only when it still equals `expected`, decided inside the job. */
+export function clearOAuthStateIfAsync(serverName, expected, options, guard) {
+    return updateAuthEntryAsync(serverName, options, guard, (current) => {
+        if (current?.oauthState !== expected)
+            return { result: undefined };
+        const next = { ...current };
+        delete next.oauthState;
+        return { next, result: undefined };
+    }, true, true); // fresh, non-migrating, non-publishing read: an external update while queued must not be judged on a stale cache
+}
+/** Async twin of clearCodeVerifier. */
+export function clearCodeVerifierAsync(serverName, options, guard) {
+    return updateAuthEntryAsync(serverName, options, guard, (current) => {
+        if (current?.codeVerifier === undefined)
+            return { result: undefined };
+        delete current.codeVerifier;
+        return { next: current, result: undefined };
+    });
+}
+/**
+ * Conditional issuer backfill for tokens. Inside the job: re-validate the URL,
+ * the observed access-token identity and (via `canBind`) the issuer bindings;
+ * patch only the missing issuer, otherwise skip. Returns the validated stored
+ * entry (undefined if absent / URL changed), never the caller's earlier snapshot.
+ */
+export function backfillTokenIssuerAsync(serverName, serverUrl, observedAccessToken, issuer, canBind, options, guard) {
+    return updateAuthEntryAsync(serverName, options, guard, (current) => {
+        if (!current?.serverUrl || current.serverUrl !== serverUrl)
+            return { result: undefined };
+        const tokens = current.tokens;
+        if (tokens && tokens.accessToken === observedAccessToken && tokens.issuer === undefined && canBind(current)) {
+            tokens.issuer = issuer;
+            return { next: current, result: current };
+        }
+        return { result: current };
+    });
+}
+/** Conditional issuer backfill for a dynamic client registration; same contract as backfillTokenIssuerAsync. */
+export function backfillClientIssuerAsync(serverName, serverUrl, observedClientId, issuer, canBind, options, guard) {
+    return updateAuthEntryAsync(serverName, options, guard, (current) => {
+        if (!current?.serverUrl || current.serverUrl !== serverUrl)
+            return { result: undefined };
+        const clientInfo = current.clientInfo;
+        if (clientInfo && clientInfo.clientId === observedClientId && clientInfo.issuer === undefined && canBind(current)) {
+            clientInfo.issuer = issuer;
+            return { next: current, result: current };
+        }
+        return { result: current };
+    });
+}
+/**
+ * Persist the issuer-bound stub of a config-pre-registered client (the secret
+ * never enters the store). The write is conditional on the state the caller's
+ * read observed (`observed`: the full entry): if a queued write
+ * changed any of it meanwhile, nothing is written and `undefined` is returned so
+ * the caller discards its stale result. Also skipped when the stored stub already
+ * matches or an existing issuer binding conflicts. Returns the validated stored entry.
+ */
+export function ensureConfiguredClientAsync(serverName, serverUrl, stub, observed, canBind, options, guard) {
+    return updateAuthEntryAsync(serverName, options, guard, (current) => {
+        // Any change to the observed entry (tokens included) skips the URL-resetting stub write.
+        // A same-URL current entry is still returned so the caller validates issuer bindings.
+        if (JSON.stringify(current) !== JSON.stringify(observed)) {
+            return { result: current?.serverUrl === serverUrl ? current : undefined };
+        }
+        const sameUrl = current?.serverUrl === serverUrl;
+        const stored = sameUrl ? current?.clientInfo : undefined;
+        if (stored?.clientId === stub.clientId && stored.issuer === stub.issuer && stored.configPreRegistered === true) {
+            return { result: current };
+        }
+        if (sameUrl && current && !canBind(current))
+            return { result: current };
+        const next = applyClientInfoUpdate(current ?? {}, stub, serverUrl);
+        return { next, result: next };
+    });
+}
+async function removeAuthEntryFromStoreAsync(store, serverName, beforeDelete) {
+    const account = getAuthEntryAccount(serverName);
+    let manifest;
+    try {
+        if (store.kind !== 'encrypted-file') {
+            const payload = await store.read(account);
+            manifest = payload === undefined ? undefined : readChunkManifestFromPayload(serverName, payload, authSecretStoreLabel(store));
+        }
+    }
+    catch (error) {
+        throw new OAuthCredentialStoreError(`Failed to remove OAuth credentials for ${serverName} from the ${authSecretStoreLabel(store)}`, 'remove', error, store.kind);
+    }
+    beforeDelete(); // freshness veto after the last preparatory await, before anything is deleted
+    try {
+        await store.remove(account); // root first: never leave a live manifest with missing chunks
+    }
+    catch (error) {
+        throw new OAuthCredentialStoreError(`Failed to remove OAuth credentials for ${serverName} from the ${authSecretStoreLabel(store)}`, 'remove', error, store.kind);
+    }
+    const failure = await removeChunkPayloadsAsync(store, account, manifest);
+    if (failure !== undefined) {
+        throw new OAuthCredentialCleanupError(`OAuth credentials for ${serverName} were removed from the ${authSecretStoreLabel(store)}, but stale credential chunks could not be cleaned up`, failure, store.kind);
+    }
+}
+/**
+ * Async twin of removeAuthEntry / clearAllCredentials, run as one job ordered
+ * behind in-flight jobs. A logout passes no guard (the revoker's authority is
+ * implicit); a provider passes its own so a revoked flow cannot clear.
+ * The legacy plaintext file is removed first so a partial failure can never
+ * resurrect removed credentials through legacy migration.
+ */
+export function removeAuthEntryAsync(serverName, options, guard) {
+    return runCredentialJob(serverName, options, guard ?? {}, 'mutate', async (ctx) => {
+        ctx.check();
+        let started = false;
+        try {
+            await removeAuthEntryFromStoreAsync(ctx.store, serverName, () => {
+                ctx.assertFresh();
+                started = true;
+                if (options?.credentialStore !== 'encrypted-file')
+                    removeLegacyAuthEntry(serverName, options);
+            });
+        }
+        finally {
+            if (started)
+                safeEvictAuthEntryCache(serverName, options); // vetoed before deleting: cache preserved
+        }
+        ctx.check();
+    });
+}
+export function clearAllCredentialsAsync(serverName, options, guard) {
+    return removeAuthEntryAsync(serverName, options, guard);
 }
 //# sourceMappingURL=mcp-auth.js.map

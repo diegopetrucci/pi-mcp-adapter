@@ -309,14 +309,15 @@ export async function initializeMcp(
   const cache = serverEntries.length > 0 ? loadMetadataCache() : null;
   const needsDiscovery = new Set<string>();
   const failedDiscovery = new Set<string>();
-  // Xcode prompts for approval on every new mcpbridge connection, so probing the bridge at startup would
-  // prompt even in sessions that never use Xcode. These connect on first use instead (unless the user set
+  // Xcode prompts for approval on every new mcpbridge connection, and OS-stored OAuth/bearer credentials
+  // prompt for Keychain access, so probing these at startup would prompt even in sessions that never use
+  // them. These connect on first use instead (unless the user set
   // lifecycle eager/keep-alive, which is not covered here) and record no discovery-failure marker.
   const firstUseOnlyServers = new Set(
-    serverEntries.filter(([, definition]) => connectsOnFirstUseOnly(definition)).map(([name]) => name),
+    serverEntries.filter(([, definition]) => connectsOnFirstUseOnly(definition, config.settings)).map(([name]) => name),
   );
   if (firstUseOnlyServers.size > 0) {
-    logger.debug(`MCP: deferring Xcode bridge server(s) until first use: ${[...firstUseOnlyServers].join(", ")}`);
+    logger.debug(`MCP: deferring Xcode bridge / OS-stored-credential server(s) until first use: ${[...firstUseOnlyServers].join(", ")}`);
   }
 
   const prefix = config.settings?.toolPrefix ?? "server";
