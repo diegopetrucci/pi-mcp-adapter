@@ -467,7 +467,7 @@ describe("McpServerManager HTTP bearer auth", () => {
     const manager = new McpServerManager();
 
     const pending = manager.connect("deferred-logout", { url: "https://example.test/mcp" });
-    expect(mocks.httpTransports).toHaveLength(1);
+    await vi.waitFor(() => expect(mocks.httpTransports).toHaveLength(1));
     expect(mocks.httpTransports[0].options.authProvider).toBeUndefined();
     await removeAuth("deferred-logout");
     release();
@@ -484,6 +484,119 @@ describe("McpServerManager HTTP bearer auth", () => {
     await manager.connect("anonymous", { url: "https://example.test/mcp" });
 
     expect(mocks.httpTransports.at(-1)!.options.authProvider).toBeUndefined();
+  });
+
+  it("surfaces the credential-store failure when an anonymous attempt is challenged after an unavailable probe", async () => {
+    const { McpServerManager } = await import("../server-manager.ts");
+    const { getTestAuthSecretStoreReadCount } = await import("../mcp-auth.ts");
+    process.env.PI_MCP_ADAPTER_TEST_AUTH_STORE = "unavailable";
+    mocks.connectErrors.push(new SdkHttpError(SdkErrorCode.ClientHttpAuthentication, "HTTP 401", { status: 401 }));
+    const reads = getTestAuthSecretStoreReadCount();
+
+    const manager = new McpServerManager();
+    await expect(manager.connect("challenged", { url: "https://example.test/mcp" }))
+      .rejects.toThrow("OAuth credential store unavailable");
+
+    expect(getTestAuthSecretStoreReadCount() - reads).toBe(1);
+    expect(mocks.httpTransports).toHaveLength(1);
+    expect(mocks.httpTransports[0].options.authProvider).toBeUndefined();
+  });
+
+  describe("pending native credential reads", () => {
+    const reads: string[] = [];
+    const releases: (() => void)[] = [];
+    class HangingEntry {
+      constructor(readonly service: string, readonly account: string) {}
+      getPassword(): Promise<string | null> {
+        reads.push(this.service);
+        return new Promise(resolve => releases.push(() => resolve(null)));
+      }
+      async setPassword(): Promise<void> {}
+      async deleteCredential(): Promise<boolean> { return false; }
+    }
+    beforeEach(async () => {
+      reads.length = 0;
+      delete process.env.PI_MCP_ADAPTER_TEST_AUTH_STORE;
+      process.env.PI_MCP_ADAPTER_DISABLE_KEYRING_RECOVERY = "1";
+      (await import("../secure-keyring.ts")).setTestAsyncSecureKeyringEntryClass(HangingEntry as never);
+      (await import("../mcp-auth.ts")).setTestAsyncKeyringEntryClass(HangingEntry as never);
+    });
+    afterEach(async () => {
+      // Release held native reads so the shared keyring queue drains.
+      for (const release of releases.splice(0)) release();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      delete process.env.PI_MCP_ADAPTER_DISABLE_KEYRING_RECOVERY;
+      (await import("../secure-keyring.ts")).setTestAsyncSecureKeyringEntryClass(undefined);
+      (await import("../mcp-auth.ts")).setTestAsyncKeyringEntryClass(undefined);
+    });
+
+    it("rejects connect promptly when the signal aborts during a pending implicit probe or stored-bearer read", async () => {
+      const { McpServerManager } = await import("../server-manager.ts");
+      for (const definition of [
+        { url: "https://example.test/mcp" },
+        { url: "https://example.test/mcp", auth: "bearer" as const, bearerTokenStore: true },
+      ]) {
+        const controller = new AbortController();
+        const manager = new McpServerManager();
+        const pending = manager.connect("hung", definition, controller.signal);
+        await vi.waitFor(() => expect(reads.length).toBeGreaterThan(0));
+        controller.abort(new Error("abort pending read"));
+        await expect(pending).rejects.toThrow("abort pending read");
+        expect(mocks.httpTransports).toHaveLength(0);
+        reads.length = 0;
+        for (const release of releases.splice(0)) release();
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    });
+
+    it("rejects connect when the runtime signal aborts, and closeAll does not hang, during a pending read", async () => {
+      const { McpServerManager } = await import("../server-manager.ts");
+      const runtime = new AbortController();
+      const manager = new McpServerManager();
+      manager.setRuntimeSignal(runtime.signal);
+      const pending = manager.connect("hung", { url: "https://example.test/mcp" });
+      pending.catch(() => {});
+      await vi.waitFor(() => expect(reads.length).toBe(1));
+      runtime.abort(new Error("session replaced"));
+      await expect(pending).rejects.toThrow("session replaced");
+      // The abandoned native read still holds the keyring lane; let it finish.
+      for (const release of releases.splice(0)) release();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      reads.length = 0;
+
+      const second = new McpServerManager();
+      const pendingClose = second.connect("hung2", { url: "https://example.test/mcp" });
+      pendingClose.catch(() => {});
+      await vi.waitFor(() => expect(reads.length).toBe(1));
+      await second.closeAll();
+      await expect(pendingClose).rejects.toThrow();
+    });
+
+    it("keeps timers firing while an explicit stored-bearer read is pending", async () => {
+      const { McpServerManager } = await import("../server-manager.ts");
+      const controller = new AbortController();
+      const pending = new McpServerManager().connect("hung", {
+        url: "https://example.test/mcp", auth: "bearer", bearerTokenStore: true,
+      }, controller.signal);
+      pending.catch(() => {});
+      await vi.waitFor(() => expect(reads.length).toBe(1));
+      let ticks = 0;
+      const timer = setInterval(() => { ticks++; }, 5);
+      await new Promise(resolve => setTimeout(resolve, 60));
+      clearInterval(timer);
+      expect(ticks).toBeGreaterThan(3);
+      controller.abort(new Error("done"));
+      await expect(pending).rejects.toThrow("done");
+    });
+
+    it("does not read the bearer store when an inline bearer token takes precedence", async () => {
+      const { McpServerManager } = await import("../server-manager.ts");
+      await new McpServerManager().connect("inline", {
+        url: "https://example.test/mcp", auth: "bearer", bearerToken: "inline-token", bearerTokenStore: true,
+      });
+      expect(reads).toEqual([]);
+      expect(mocks.httpTransports.at(-1)!.options.requestInit?.headers?.Authorization).toBe("Bearer inline-token");
+    });
   });
 
   it("keeps implicit OAuth deferred when stored credentials are malformed", async () => {

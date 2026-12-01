@@ -14,6 +14,8 @@ export type BearerCredentialStatus = {
     message: string;
 };
 export declare function getBearerTokenForUrl(serverName: string, serverUrl: string): string | undefined;
+/** Async twin of getBearerTokenForUrl: native reads run off the main thread through the keyring queue. */
+export declare function getBearerTokenForUrlAsync(serverName: string, serverUrl: string, signal?: AbortSignal): Promise<string | undefined>;
 export declare function saveBearerTokenForUrl(serverName: string, token: string, serverUrl: string): void;
 export declare function removeBearerToken(serverName: string): void;
 export declare function inspectBearerTokenForUrl(serverName: string, serverUrl: string): BearerCredentialStatus;

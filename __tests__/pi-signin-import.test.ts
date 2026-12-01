@@ -172,6 +172,70 @@ describe("importing sign-ins from Pi's built-in MCP", () => {
     expect(ctx.ui.notify).toHaveBeenCalledWith('"docs" is already signed in with the adapter; nothing imported.', "info");
   });
 
+  it("does not overwrite a sign-in another process wrote while the prompt was open, even with a cached absence", async () => {
+    vi.stubEnv("PI_MCP_ADAPTER_DISABLE_AUTH_CACHE", "");
+    writePiAuth({ "https://docs.example/mcp": piEntry("https://docs.example/mcp") });
+    const { offerPiSignInImports, getAuthEntry, getAuthForUrl, saveAuthEntry, removeAuthEntry, getTestAuthSecretStoreEntries, setTestAuthSecretStoreEntry } = await loadModules();
+    const config: McpConfig = { mcpServers: { docs: { url: "https://docs.example/mcp", auth: "oauth" } } };
+    const ctx = createCtx(IMPORT);
+    ctx.ui.select.mockImplementation(async () => {
+      // Simulate an external process: the store gains the entry while this process caches absence.
+      saveAuthEntry("docs", { tokens: { accessToken: "external-access" } }, "https://docs.example/mcp");
+      const external = getTestAuthSecretStoreEntries();
+      removeAuthEntry("docs");
+      expect(getAuthEntry("docs")).toBeUndefined(); // cached absence
+      for (const [account, payload] of external) setTestAuthSecretStoreEntry(account, payload);
+      return IMPORT;
+    });
+
+    await offerPiSignInImports(ctx, config);
+
+    ctx.ui.select.mockImplementation(async () => IMPORT);
+    expect(ctx.ui.notify).toHaveBeenCalledWith('"docs" is already signed in with the adapter; nothing imported.', "info");
+    expect(getAuthForUrl("docs", "https://docs.example/mcp")?.tokens?.accessToken).not.toBe("pi-access");
+  });
+
+  it("writes nothing when a logout starts while the import prompt is open", async () => {
+    writePiAuth({ "https://docs.example/mcp": piEntry("https://docs.example/mcp") });
+    const { offerPiSignInImports, getAuthForUrl, beginOAuthRevocation } = await loadModules();
+    const config: McpConfig = { mcpServers: { docs: { url: "https://docs.example/mcp", auth: "oauth" } } };
+    const ctx = createCtx(IMPORT);
+    ctx.ui.select.mockImplementation(async () => {
+      beginOAuthRevocation("docs")(); // logout began and finished while the prompt was open
+      return IMPORT;
+    });
+
+    await offerPiSignInImports(ctx, config);
+
+    expect(getAuthForUrl("docs", "https://docs.example/mcp")).toBeUndefined();
+    expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("Imported"), "info");
+  });
+
+  it("writes nothing when the session is replaced after the prompt resolved but before the queued save runs", async () => {
+    writePiAuth({ "https://docs.example/mcp": piEntry("https://docs.example/mcp") });
+    const { offerPiSignInImports, getAuthForUrl } = await loadModules();
+    const { runKeyringJob } = await import("../keyring-queue.ts");
+    const config: McpConfig = { mcpServers: { docs: { url: "https://docs.example/mcp", auth: "oauth" } } };
+    let current = true;
+    let release!: () => void;
+    let blocker!: Promise<void>;
+    const ctx = createCtx(IMPORT);
+    ctx.ui.select.mockImplementation(async () => {
+      // Queued before the import job, so the save waits behind it.
+      blocker = runKeyringJob({ lane: "native", key: "docs", mutates: true }, () => new Promise<void>((resolve) => { release = resolve; }));
+      return IMPORT;
+    });
+    const done = offerPiSignInImports(ctx, config, undefined, () => current);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    current = false; // replaced while the save job waits behind the blocker
+    release();
+    await blocker;
+    await done;
+
+    expect(getAuthForUrl("docs", "https://docs.example/mcp")).toBeUndefined();
+  });
+
   it("imports nothing and leaves Pi's file untouched on Sign in again, and does not ask again", async () => {
     writePiAuth({ "https://docs.example/mcp": piEntry("https://docs.example/mcp") });
     const before = readFileSync(piAuthPath);
@@ -265,10 +329,71 @@ describe("importing sign-ins from Pi's built-in MCP", () => {
     vi.doUnmock("../mcp-panel.ts");
   });
 
+  it("panel import reports busy without reading the store while credential jobs are pending", async () => {
+    writePiAuth({ "https://docs.example/mcp": piEntry("https://docs.example/mcp") });
+    const { getAuthForUrl, getTestAuthSecretStoreReadCount } = await loadModules();
+    const { runKeyringJob } = await import("../keyring-queue.ts");
+    const createMcpPanel = vi.fn((_config, _cache, _provenance, _callbacks, _tui, done) => {
+      done({ cancelled: true, changes: new Map(), disabledChanges: new Map() });
+      return { dispose() {} };
+    });
+    vi.doMock("../mcp-panel.ts", () => ({ createMcpPanel }));
+    const { openMcpPanel } = await import("../commands.ts");
+    const ui = { notify: vi.fn(), select: vi.fn(), custom: vi.fn((renderer: any) => renderer({ requestRender: vi.fn() }, {}, {}, vi.fn())) };
+    await openMcpPanel({
+      config: { mcpServers: { docs: { url: "https://docs.example/mcp", auth: "oauth" } } },
+      manager: { getConnection: () => null },
+      toolMetadata: new Map(),
+      failureTracker: new Map(),
+    } as any, { getFlag: () => undefined } as any, { hasUI: true, mode: "tui", cwd: root, ui } as any);
+    const callbacks = createMcpPanel.mock.calls[0]![3];
+
+    let release!: () => void;
+    const blocker = runKeyringJob({ lane: "native", key: "docs", mutates: true }, () => new Promise<void>((resolve) => { release = resolve; }));
+    const readsBefore = getTestAuthSecretStoreReadCount();
+    const result = callbacks.importPiSignIns?.();
+    release();
+    await blocker;
+
+    expect(result).toEqual({ imported: [], failed: [{ server: "docs", error: 'Credentials for "docs" are busy; retry in a moment.' }] });
+    expect(getTestAuthSecretStoreReadCount()).toBe(readsBefore);
+    expect(getAuthForUrl("docs", "https://docs.example/mcp")).toBeUndefined();
+    vi.doUnmock("../mcp-panel.ts");
+  });
+
+  it("installs the panel import action when every match is busy at open time", async () => {
+    writePiAuth({ "https://docs.example/mcp": piEntry("https://docs.example/mcp") });
+    await loadModules();
+    const { runKeyringJob } = await import("../keyring-queue.ts");
+    const createMcpPanel = vi.fn((_config, _cache, _provenance, _callbacks, _tui, done) => {
+      done({ cancelled: true, changes: new Map(), disabledChanges: new Map() });
+      return { dispose() {} };
+    });
+    vi.doMock("../mcp-panel.ts", () => ({ createMcpPanel }));
+    const { openMcpPanel } = await import("../commands.ts");
+    const ui = { notify: vi.fn(), select: vi.fn(), custom: vi.fn((renderer: any) => renderer({ requestRender: vi.fn() }, {}, {}, vi.fn())) };
+
+    let release!: () => void;
+    const blocker = runKeyringJob({ lane: "native", key: "docs", mutates: true }, () => new Promise<void>((resolve) => { release = resolve; }));
+    await openMcpPanel({
+      config: { mcpServers: { docs: { url: "https://docs.example/mcp", auth: "oauth" } } },
+      manager: { getConnection: () => null },
+      toolMetadata: new Map(),
+      failureTracker: new Map(),
+    } as any, { getFlag: () => undefined } as any, { hasUI: true, mode: "tui", cwd: root, ui } as any);
+    const callbacks = createMcpPanel.mock.calls[0]![3];
+    release();
+    await blocker;
+
+    expect(callbacks.importPiSignIns).toBeTypeOf("function");
+    vi.doUnmock("../mcp-panel.ts");
+  });
+
   it("asks at session start in Pi with the current config, before the first connection", async () => {
     const { url, authorizations } = await startBearerServer("pi-access");
     writePiAuth({ [String(new URL(url))]: piEntry(url) });
-    // Lazy with no metadata cache: the session's startup bootstrap is the first connection.
+    // Lazy with no metadata cache: stored-credential servers are deferred to first use, so the
+    // first connection is the first `mcp` connect (after the session-start import offer).
     const writeConfig = (serverUrl: string) => writeFileSync(join(agentDir, "mcp-adapter.json"), JSON.stringify({
       mcpServers: { docs: { url: serverUrl, auth: "oauth" } },
       settings: { sampling: false, elicitation: false },
@@ -294,6 +419,9 @@ describe("importing sign-ins from Pi's built-in MCP", () => {
     const ui = { notify: vi.fn(), setStatus: vi.fn(), select, theme: { fg: (_color: string, value: string) => value } } as any;
     try {
       await session.bindExtensions({ mode: "tui", uiContext: ui, onError: () => undefined });
+      expect(authorizations).toEqual([]);
+      const mcpTool = session.extensionRunner.getToolDefinition("mcp");
+      await mcpTool!.execute("first-use", { connect: "docs" }, undefined, undefined, { hasUI: true, mode: "tui", cwd, ui } as any);
       await vi.waitFor(() => expect(authorizations.length).toBeGreaterThan(0), { timeout: 5_000 });
 
       expect(select).toHaveBeenCalledTimes(1);

@@ -1,7 +1,7 @@
 import { getValidToken } from "./mcp-auth-flow.ts";
 import {
   inspectAuthForUrl,
-  updateTokens,
+  updateTokensAsync,
   type AuthStorageOptions,
   type StoredTokens,
 } from "./mcp-auth.ts";
@@ -48,5 +48,5 @@ export async function updateMcpOAuthTokensForUrl(
   tokens: McpOAuthTokens,
   options?: McpOAuthStorageOptions,
 ): Promise<void> {
-  updateTokens(serverName, tokens, serverUrl, options);
+  await updateTokensAsync(serverName, tokens, serverUrl, options);
 }

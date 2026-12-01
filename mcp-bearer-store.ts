@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createSecureKeyringStore, getTestSecureKeyringEntries, getTestSecureKeyringReadCount, removeTestSecureKeyringEntry, resetTestSecureKeyring, setTestSecureKeyringEntry } from "./secure-keyring.ts";
+import { type AsyncSecureKeyringStore, createAsyncSecureKeyringStore, createSecureKeyringStore, getTestSecureKeyringEntries, getTestSecureKeyringReadCount, removeTestSecureKeyringEntry, resetTestSecureKeyring, setTestSecureKeyringEntry } from "./secure-keyring.ts";
 
 type BearerSecretStore = {
   read(account: string): string | undefined;
@@ -40,6 +40,10 @@ export type BearerCredentialStatus =
 
 function getBearerSecretStore(): BearerSecretStore {
   return createSecureKeyringStore(BEARER_SECRET_SERVICE);
+}
+
+function getAsyncBearerSecretStore(): AsyncSecureKeyringStore {
+  return createAsyncSecureKeyringStore(BEARER_SECRET_SERVICE);
 }
 
 function getBearerAccount(serverName: string): string {
@@ -155,6 +159,33 @@ function readBearerRecordFromStore(store: BearerSecretStore, serverName: string)
   }
 }
 
+async function readBearerRecordFromStoreAsync(store: AsyncSecureKeyringStore, serverName: string, signal?: AbortSignal): Promise<StoredBearerTokenRecord | undefined> {
+  const account = getBearerAccount(serverName);
+  try {
+    const payload = await store.read(account, signal);
+    if (payload === undefined) return undefined;
+    const manifest = readManifest(serverName, payload);
+    let recordPayload = payload;
+    if (manifest) {
+      const chunks: string[] = [];
+      for (const chunkName of chunkAccounts(account, manifest)) {
+        const chunk = await store.read(chunkName, signal);
+        if (chunk === undefined) throw new Error(`Missing bearer token chunk for ${serverName}`);
+        chunks.push(chunk);
+      }
+      recordPayload = chunks.join("");
+    }
+    return parseBearerPayload(serverName, recordPayload);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new BearerCredentialStoreError(
+      `Failed to read bearer token for ${serverName} from the OS secure credential store`,
+      "read",
+      error,
+    );
+  }
+}
+
 function writeBearerRecordToStore(store: BearerSecretStore, serverName: string, record: StoredBearerTokenRecord): void {
   const account = getBearerAccount(serverName);
   const payload = JSON.stringify(record);
@@ -205,6 +236,13 @@ function removeBearerRecordFromStore(store: BearerSecretStore, serverName: strin
 
 export function getBearerTokenForUrl(serverName: string, serverUrl: string): string | undefined {
   const record = readBearerRecordFromStore(getBearerSecretStore(), serverName);
+  if (!record) return undefined;
+  return record.serverUrl === serverUrl ? record.token : undefined;
+}
+
+/** Async twin of getBearerTokenForUrl: native reads run off the main thread through the keyring queue. */
+export async function getBearerTokenForUrlAsync(serverName: string, serverUrl: string, signal?: AbortSignal): Promise<string | undefined> {
+  const record = await readBearerRecordFromStoreAsync(getAsyncBearerSecretStore(), serverName, signal);
   if (!record) return undefined;
   return record.serverUrl === serverUrl ? record.token : undefined;
 }

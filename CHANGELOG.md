@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- TLH fork: OS credential-store access (macOS Keychain, Linux Secret Service, Windows Credential Manager) for MCP OAuth and stored bearer tokens on the connect, provider, logout, refresh, and Pi sign-in import paths now runs off the main thread through `@napi-rs/keyring` `AsyncEntry` in one serialized lane, so an OS prompt (for example macOS Keychain re-prompting after a Homebrew node upgrade) no longer freezes the Pi/TLH TUI. Whole credential operations are serialized (updates, issuer backfill, and logout ordering), and the encrypted-file store has its own lane. A started native operation cannot be cancelled: an unanswered prompt holds later credential I/O, including logout, until it is answered, while connect and shutdown still reject promptly.
+- TLH fork: implicit-OAuth servers keep the anonymous fallback when the credential store is unavailable; if the server then challenges for auth, the adapter reports the credential-store error instead of re-prompting.
+- TLH fork: HTTP `lazy` and `lazy-keep-alive` servers with `auth: "oauth"` (not `oauth: false`, not the encrypted-file store) or `auth: "bearer"` with `bearerTokenStore: true` (and no `bearerToken`/`bearerTokenEnv` field at all) now connect only on first use; stdio and socket servers are unaffected, like Xcode `mcpbridge`, so startup does not trigger credential-store prompts. Tradeoff: with a cold metadata cache their tools are absent from search and direct tools until first use or a `/mcp` reconnect. Set `lifecycle: "eager"` or `"keep-alive"` to opt back into a startup connection.
+
+- TLH fork: review follow-ups for the async credential work: the Pi sign-in import now captures OAuth authority before its prompt and re-checks session, signal and authority inside the queued save, with a fresh non-migrating absent check; the `/mcp` panel import checks for pending credential jobs before reading the store; runtime shutdown detaches flow state without a synchronous store read and clears persisted OAuth state as a conditional queued job it does not await; a malformed stored record seen by the implicit-OAuth probe is surfaced (not re-read) if the anonymous attempt is then challenged; a configured-client stub or expired registration returned by the issuer backfill is no longer exposed.
+
+### Known limitations
+
+- TLH fork: bearer `!cmd` and `requestHeadersCommand` launch their command asynchronously (`spawn`), but `!cmd` values in HTTP headers and a configured OAuth `clientSecret` of `!cmd` still run synchronously through `spawnSync` (`utils.ts`), so such a command that itself touches the Keychain can still block the TUI. Endpoint diagnostics after a failed attempt are not abortable and can delay cancellation by a few seconds.
+- TLH fork: credential jobs queued by a provider are bound to the runtime signal, not to the individual connect attempt. Cancelling or replacing one connection can leave a queued job that still runs (and may show an OS prompt or migrate credentials) after `connect()` has rejected; the job's OAuth authority fence still prevents writes after logout or session replacement.
+- TLH fork: the startup Pi sign-in offer (separate from server connections) can still probe the credential store at startup in interactive sessions.
+
+- TLH fork: some credential reads are still synchronous: `/mcp` panel auth status, `getAuthStatus`, `getOAuthState` in the interactive callback path, and the public sync read exports (for example `inspectMcpOAuthTokensForUrl`). The `/mcp` panel "import sign-ins from Pi" action returns a busy error while a credential job for that server is in flight.
+
 ## [5.2.0] - 2026-11-10
 
 ### Changed

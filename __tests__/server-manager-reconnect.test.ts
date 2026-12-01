@@ -300,12 +300,15 @@ describe("McpServerManager.reconnect", () => {
     let finishDiscovery!: () => void;
     const discovery = new Promise<void>((resolve) => { finishDiscovery = resolve; });
 
-    const connecting = manager.connect("candidate", def);
-    const client = mocks.clients.at(-1)!;
-    client.listTools.mockImplementation(async () => {
-      await discovery;
-      return { tools: [{ name: "stale" }] };
+    mocks.connectImplementations.push(async () => {
+      mocks.clients.at(-1)!.listTools.mockImplementation(async () => {
+        await discovery;
+        return { tools: [{ name: "stale" }] };
+      });
     });
+    const connecting = manager.connect("candidate", def);
+    await vi.waitFor(() => expect(mocks.clients.length).toBeGreaterThan(0));
+    const client = mocks.clients.at(-1)!;
     await vi.waitFor(() => expect(client.listTools).toHaveBeenCalled());
 
     client.onclose!();

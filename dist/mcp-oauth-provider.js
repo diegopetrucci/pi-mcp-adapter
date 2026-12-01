@@ -5,7 +5,7 @@
  * Handles OAuth client registration, token storage, and authorization redirection.
  */
 import { UnauthorizedError, } from "@modelcontextprotocol/client";
-import { getAuthForUrl, updateTokens, updateClientInfo, clearAllCredentials, clearCodeVerifier, invalidateAuthEntryCache, captureOAuthAuthority, } from "./mcp-auth.js";
+import { getAuthEntryAsync, getAuthForUrlAsync, updateTokensAsync, updateClientInfoAsync, clearAllCredentialsAsync, clearCodeVerifierAsync, backfillClientIssuerAsync, backfillTokenIssuerAsync, ensureConfiguredClientAsync, invalidateAuthEntryCache, captureOAuthAuthority, } from "./mcp-auth.js";
 import { OAuthMetadataSchema, OpenIdProviderDiscoveryMetadataSchema } from "@modelcontextprotocol/core";
 import { createOAuthFetch } from "./mcp-auth-fetch.js";
 import { resolveCommandSecret } from "./utils.js";
@@ -196,12 +196,16 @@ export class McpOAuthProvider {
     flowIssuerMismatch = false;
     flowState;
     invalidatedAccessToken;
+    /** Bumped on every provider-local token rejection; lets tokens() detect one that happened while it awaited. */
+    fullInvalidationEpoch = 0;
     invalidatedClientId;
     staleRedirectClientId;
     lastObservedClientId;
     lastSavedAccessToken;
     pendingAuthAccessToken;
     assertAuthority;
+    authGuard;
+    rereadingClientInformation = false;
     constructor(serverName, serverUrl, config, callbacks, storageOptions = {}, runtimeSignal, initialState, authority) {
         this.serverName = serverName;
         this.serverUrl = serverUrl;
@@ -211,6 +215,15 @@ export class McpOAuthProvider {
         this.runtimeSignal = runtimeSignal;
         this.assertAuthority = authority ?? captureOAuthAuthority(serverName);
         this.assertAuthority();
+        // Checked by the credential queue before any job starts and before its result is used.
+        this.authGuard = {
+            signal: runtimeSignal,
+            authority: () => {
+                if (!this.active)
+                    throw new Error("OAuth flow is no longer active");
+                this.assertAuthority();
+            },
+        };
         if (config.clientId === undefined && config.clientMetadataUrl !== undefined) {
             this.clientMetadataUrl = config.clientMetadataUrl;
         }
@@ -251,6 +264,11 @@ export class McpOAuthProvider {
             this.flowIssuerMismatch = true;
             throw new Error(`OAuth authorization server issuer changed for ${this.serverName}; clear credentials before authenticating again`);
         }
+    }
+    /** True when no stored issuer binding contradicts `issuer` (non-throwing twin of assertStoredIssuerBindings). */
+    canBindIssuer(entry, issuer) {
+        return [entry.clientInfo?.issuer, entry.tokens?.issuer]
+            .every(storedIssuer => storedIssuer === undefined || issuersMatch(storedIssuer, issuer));
     }
     throwIfInactive() {
         if (!this.active)
@@ -312,7 +330,8 @@ export class McpOAuthProvider {
             invalidateAuthEntryCache(this.serverName);
         }
         const issuer = this.discoveredIssuer;
-        const stored = await getAuthForUrl(this.serverName, this.serverUrl, this.storageOptions);
+        const observedEntry = await getAuthEntryAsync(this.serverName, this.storageOptions, this.authGuard);
+        const stored = observedEntry?.serverUrl && observedEntry.serverUrl === this.serverUrl ? observedEntry : undefined;
         this.throwIfInactive();
         this.assertStoredIssuerBindings(stored, issuer);
         // Check config first (pre-registered client). Store only its issuer binding.
@@ -323,7 +342,15 @@ export class McpOAuthProvider {
                 : undefined;
             if (issuer && (storedClient?.issuer !== issuer || storedClient.configPreRegistered !== true)) {
                 this.throwIfInactive();
-                updateClientInfo(this.serverName, { clientId: this.config.clientId, issuer, configPreRegistered: true }, this.serverUrl, this.storageOptions);
+                // Conditional patch evaluated inside the credential job: skips when the
+                // stub is already current or another issuer binding conflicts.
+                const latest = await ensureConfiguredClientAsync(this.serverName, this.serverUrl, { clientId: this.config.clientId, issuer, configPreRegistered: true }, 
+                // Entry this read observed; the stub is only written if it is unchanged.
+                observedEntry, entry => this.canBindIssuer(entry, issuer), this.storageOptions, this.authGuard);
+                this.throwIfInactive();
+                // Stub skipped if a queued write changed the entry; the current same-URL entry is validated either way.
+                if (latest !== undefined)
+                    this.assertStoredIssuerBindings(latest, issuer);
             }
             const clientSecret = this.config.clientSecret?.startsWith("!")
                 ? resolveCommandSecret(this.config.clientSecret, `MCP server "${this.serverName}" OAuth clientSecret`)
@@ -336,7 +363,7 @@ export class McpOAuthProvider {
         }
         // Keep client registration associated with this in-flight flow even if
         // another runtime writes the shared persistent entry for the same name.
-        const clientInfo = this.flowClientInfo ?? stored?.clientInfo;
+        let clientInfo = this.flowClientInfo ?? stored?.clientInfo;
         if (clientInfo?.clientId === this.invalidatedClientId)
             return undefined;
         const clientMetadataUrl = this.clientMetadataUrl;
@@ -363,28 +390,56 @@ export class McpOAuthProvider {
             // would let a token refresh go out with a client_id but no secret,
             // causing invalid_client and credential invalidation. Return undefined
             // so callers treat this as "no client info".
-            const isConfiguredCimd = clientMetadataUrl !== undefined
-                && clientInfo.clientId === clientMetadataUrl;
-            const isConfigStub = clientInfo.configPreRegistered === true
-                || (clientInfo.clientSecret === undefined
-                    && clientInfo.clientIdIssuedAt === undefined
-                    && clientInfo.clientSecretExpiresAt === undefined
-                    && clientInfo.redirectUris === undefined);
-            if (isConfigStub && !isConfiguredCimd) {
+            // Also applied to the registration the backfill returns: a concurrent save can replace
+            // the same client ID with a stub or an expired registration.
+            const isIneligible = (info) => {
+                const isConfiguredCimd = clientMetadataUrl !== undefined && info.clientId === clientMetadataUrl;
+                const isConfigStub = info.configPreRegistered === true
+                    || (info.clientSecret === undefined
+                        && info.clientIdIssuedAt === undefined
+                        && info.clientSecretExpiresAt === undefined
+                        && info.redirectUris === undefined);
+                if (isConfigStub && !isConfiguredCimd)
+                    return true;
+                // Check if client secret has expired
+                return Boolean(info.clientSecretExpiresAt && info.clientSecretExpiresAt < Date.now() / 1000);
+            };
+            if (isIneligible(clientInfo))
                 return undefined;
-            }
-            // Check if client secret has expired
-            if (clientInfo.clientSecretExpiresAt && clientInfo.clientSecretExpiresAt < Date.now() / 1000) {
-                return undefined;
-            }
             if (issuer && clientInfo.issuer && !issuersMatch(clientInfo.issuer, issuer)) {
                 return undefined;
             }
             if (issuer && clientInfo.issuer === undefined) {
-                clientInfo.issuer = issuer;
-                this.flowClientInfo = clientInfo;
                 this.throwIfInactive();
-                updateClientInfo(this.serverName, clientInfo, this.serverUrl, this.storageOptions);
+                // Conditional patch: only the missing issuer of the SAME registration is
+                // written; the job returns the validated stored entry, never our snapshot.
+                const latest = await backfillClientIssuerAsync(this.serverName, this.serverUrl, clientInfo.clientId, issuer, entry => this.canBindIssuer(entry, issuer), this.storageOptions, this.authGuard);
+                this.throwIfInactive();
+                this.assertStoredIssuerBindings(latest, issuer);
+                const storedClient = latest?.clientInfo;
+                if (storedClient?.clientId === clientInfo.clientId) {
+                    if (isIneligible(storedClient))
+                        return undefined;
+                    clientInfo = storedClient;
+                }
+                else if (clientInfo === this.flowClientInfo) {
+                    // In-flight registration owned by this flow; another writer replaced the shared entry.
+                    clientInfo.issuer = issuer;
+                }
+                else if (storedClient !== undefined && !this.rereadingClientInformation) {
+                    // The stored registration was replaced while we read it: evaluate the winner instead.
+                    this.rereadingClientInformation = true;
+                    try {
+                        return await this.clientInformation();
+                    }
+                    finally {
+                        this.rereadingClientInformation = false;
+                    }
+                }
+                else {
+                    return undefined;
+                }
+                this.flowClientInfo = clientInfo;
             }
             // Keep a stale dynamic registration available for its refresh attempt,
             // but suppress it if that attempt invalidates the token and auth falls
@@ -421,11 +476,11 @@ export class McpOAuthProvider {
         this.throwIfInactive();
         const issuer = this.discoveredIssuer ?? info.issuer;
         if (this.config.clientId && info.client_id === this.config.clientId) {
-            updateClientInfo(this.serverName, {
+            await updateClientInfoAsync(this.serverName, {
                 clientId: info.client_id,
                 ...(issuer !== undefined ? { issuer } : {}),
                 configPreRegistered: true,
-            }, this.serverUrl, this.storageOptions);
+            }, this.serverUrl, this.storageOptions, this.authGuard);
             return;
         }
         const redirectUris = ("redirect_uris" in info ? info.redirect_uris : undefined)
@@ -441,7 +496,7 @@ export class McpOAuthProvider {
         this.flowClientInfo = clientInfo;
         this.invalidatedClientId = undefined;
         this.lastObservedClientId = clientInfo.clientId;
-        updateClientInfo(this.serverName, clientInfo, this.serverUrl, this.storageOptions);
+        await updateClientInfoAsync(this.serverName, clientInfo, this.serverUrl, this.storageOptions, this.authGuard);
     }
     /**
      * Get stored OAuth tokens.
@@ -455,17 +510,28 @@ export class McpOAuthProvider {
             invalidateAuthEntryCache(this.serverName);
         }
         // Use getAuthForUrl to validate tokens are for the current server URL.
-        const entry = await getAuthForUrl(this.serverName, this.serverUrl, this.storageOptions);
+        let entry = await getAuthForUrlAsync(this.serverName, this.serverUrl, this.storageOptions, this.authGuard);
         this.throwIfInactive();
         if (!entry?.tokens || entry.tokens.accessToken === this.invalidatedAccessToken)
             return undefined;
+        const rejectedAccessToken = this.invalidatedAccessToken;
+        const fullInvalidationEpoch = this.fullInvalidationEpoch;
         this.invalidatedAccessToken = undefined;
         const issuer = this.discoveredIssuer;
         this.assertStoredIssuerBindings(entry, issuer);
         if (issuer && entry.tokens.issuer === undefined) {
-            entry.tokens.issuer = issuer;
             this.throwIfInactive();
-            updateTokens(this.serverName, entry.tokens, this.serverUrl, this.storageOptions);
+            // Conditional patch: only the missing issuer of the token we observed is
+            // written; a newer/replaced credential wins and is validated and returned.
+            entry = await backfillTokenIssuerAsync(this.serverName, this.serverUrl, entry.tokens.accessToken, issuer, stored => this.canBindIssuer(stored, issuer), this.storageOptions, this.authGuard);
+            this.throwIfInactive();
+            // Recheck CURRENT provider-local rejection: it may have been set while the backfill was pending.
+            if (!entry?.tokens || entry.tokens.accessToken === rejectedAccessToken || entry.tokens.accessToken === this.invalidatedAccessToken)
+                return undefined;
+            // Full invalidation during the backfill suppresses whatever was read; a token rejection only suppresses that token.
+            if (this.fullInvalidationEpoch !== fullInvalidationEpoch)
+                return undefined;
+            this.assertStoredIssuerBindings(entry, issuer);
         }
         if (ctx !== undefined) {
             this.pendingAuthAccessToken = entry.tokens.accessToken;
@@ -488,7 +554,7 @@ export class McpOAuthProvider {
             ...(issuer !== undefined ? { issuer } : {}),
         };
         this.throwIfInactive();
-        updateTokens(this.serverName, storedTokens, this.serverUrl, this.storageOptions);
+        await updateTokensAsync(this.serverName, storedTokens, this.serverUrl, this.storageOptions, this.authGuard);
         this.invalidatedAccessToken = undefined;
         this.lastSavedAccessToken = storedTokens.accessToken;
         // Discovery must survive the browser redirect so the callback can verify
@@ -593,12 +659,13 @@ export class McpOAuthProvider {
                 this.flowIssuerMismatch = false;
                 this.flowState = undefined;
                 this.invalidatedAccessToken = undefined;
+                this.fullInvalidationEpoch++;
                 this.invalidatedClientId = undefined;
                 this.staleRedirectClientId = undefined;
                 this.lastObservedClientId = undefined;
                 this.lastSavedAccessToken = undefined;
                 this.pendingAuthAccessToken = undefined;
-                clearAllCredentials(this.serverName, this.storageOptions);
+                await clearAllCredentialsAsync(this.serverName, this.storageOptions, this.authGuard);
                 break;
             case "client":
                 // Dynamic client registrations share the same credential-store entry as
@@ -623,7 +690,7 @@ export class McpOAuthProvider {
                 invalidateAuthEntryCache(this.serverName);
                 break;
             case "verifier":
-                clearCodeVerifier(this.serverName, this.storageOptions);
+                await clearCodeVerifierAsync(this.serverName, this.storageOptions, this.authGuard);
                 break;
             case "discovery":
                 this.flowDiscoveryState = undefined;

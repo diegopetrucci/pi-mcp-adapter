@@ -549,6 +549,9 @@ describe("production native sign-in startup ownership", () => {
 
   it("holds session_start initialization behind the live offer when metadata bootstrap is cold", async () => {
     rmSync(join(fixture.agentDir, "mcp-cache.json"));
+    // Lazy stored-credential servers are deferred to first use; eager opts back into the startup bootstrap under test.
+    fixture.config.mcpServers.docs.lifecycle = "eager";
+    writeJson(fixture.configPath, fixture.config);
     const choice = deferred<string | undefined>();
     const { handlers, tools, sessionContext } = await loadFixture(fixture, async () => choice.promise);
     const start = Promise.resolve(handlers.get("session_start")?.({ type: "session_start" }, sessionContext));
