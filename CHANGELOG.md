@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.4.0] - 2026-12-15
+
 ### Changed
 
 - TLH fork: OAuth credentials are now stored per server name **and exact resolved server URL** instead of per server name, so two servers with the same name but different URLs (for example the same name defined in two projects) no longer overwrite each other's sign-in. The credential account is `v2-sha256-<sha256(JSON.stringify([name, url]))>` for the OS credential store, the Linux keyctl recovery path, and the encrypted-file store; the URL is used verbatim, without normalization. Logout resolves the URL first and clears only the configured endpoint's entry (and matching legacy plaintext); if the URL cannot be resolved, logout stops with an error that does not include the URL, without disconnecting the server or clearing anything. The logout message now says credentials were cleared "at its configured endpoint". Upstream v7.0.1 still keys OAuth credentials by server name only.
@@ -16,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Known limitations
 
 - TLH fork: the stored bearer-token store is still keyed by server name only, and in-process OAuth revocation and pending-auth tracking are still keyed by server name.
+
+### TLH fork notes - v5.4.0
+
+- Fork-only minor release shipping [#34](https://github.com/diegopetrucci/pi-mcp-adapter/pull/34) (OAuth credentials keyed by server name and exact resolved server URL, so same-named servers in different projects no longer overwrite each other's sign-in); no upstream changes are adopted and the upstream intake history/ledger is unchanged.
+- Minor (not patch) because a default changed: existing name-keyed OAuth sign-ins are not reused, so each OAuth server needs one fresh sign-in.
+- Node engine requirement is unchanged from 5.3.0: `^22.23.4 || ^24.22.1 || ^26.12.1`. The patched-Node runtime guard from #19 is retained.
+- Install pin for TLH automation: `pi install npm:@diegopetrucci/pi-mcp-adapter@5.4.0`.
+- Tag and publish evidence: pending (to be filled after publication).
 
 ## [5.3.0] - 2026-12-01
 
