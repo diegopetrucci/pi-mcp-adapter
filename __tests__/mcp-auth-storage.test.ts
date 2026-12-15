@@ -40,6 +40,16 @@ function accessTokenWithAstralCharacterAcrossNominalBoundary(): string {
   return `${"x".repeat(AUTH_SECRET_CHUNK_SIZE - tokenStart - 1)}😀${"y".repeat(100)}`;
 }
 
+/** Secure-store account for one (server name, exact URL) pair. */
+function v2Account(serverName: string, serverUrl: string): string {
+  return `v2-sha256-${createHash("sha256").update(JSON.stringify([serverName, serverUrl])).digest("hex")}`;
+}
+
+/** Legacy v1 name-only account, which the adapter must never read, write or delete. */
+function v1Account(serverName: string): string {
+  return `sha256-${createHash("sha256").update(serverName).digest("hex")}`;
+}
+
 describe("OAuth credential-store diagnostics", () => {
   it("recognizes a revoked Linux keyring through the error cause chain", () => {
     const nativeError = new Error("Couldn't access platform storage: KeyRevoked", {
@@ -103,9 +113,8 @@ describe("encrypted OAuth credential file store", () => {
     rmSync(agentDir, { recursive: true, force: true });
   });
 
-  function credentialPath(serverName: string): string {
-    const account = `sha256-${createHash("sha256").update(serverName).digest("hex")}`;
-    return join(agentDir, "mcp-oauth-encrypted", account, "credentials.json");
+  function credentialPath(serverName: string, serverUrl = SERVER_URL): string {
+    return join(agentDir, "mcp-oauth-encrypted", v2Account(serverName, serverUrl), "credentials.json");
   }
 
   it("selects only the explicit backend and ignores legacy path configuration", () => {
@@ -128,8 +137,8 @@ describe("encrypted OAuth credential file store", () => {
       expect(persisted).not.toContain(secret);
     }
     resetAuthEntryCache();
-    expect(getAuthEntry("secure-server", options)).toEqual({ ...entry, serverUrl: SERVER_URL });
-    clearAllCredentials("secure-server", options);
+    expect(getAuthEntry("secure-server", SERVER_URL, options)).toEqual({ ...entry, serverUrl: SERVER_URL });
+    clearAllCredentials("secure-server", SERVER_URL, options);
     expect(existsSync(path)).toBe(false);
   });
 
@@ -144,7 +153,7 @@ describe("encrypted OAuth credential file store", () => {
     for (const badKey of [undefined, "not-base64", Buffer.alloc(31).toString("base64"), `${key}\n`]) {
       if (badKey === undefined) delete process.env.PI_MCP_ADAPTER_OAUTH_FILE_KEY;
       else process.env.PI_MCP_ADAPTER_OAUTH_FILE_KEY = badKey;
-      expect(() => getAuthEntry("key-validation", options)).toThrow(OAuthCredentialStoreError);
+      expect(() => getAuthEntry("key-validation", SERVER_URL, options)).toThrow(OAuthCredentialStoreError);
       const status = inspectAuthForUrl("key-validation", SERVER_URL, options);
       expect(status.status).toBe("unavailable");
       if (badKey === undefined && status.status === "unavailable") {
@@ -156,9 +165,9 @@ describe("encrypted OAuth credential file store", () => {
 
   it("does not serve cached credentials after the key changes or disappears", () => {
     saveAuthEntry("key-rotation", { tokens: { accessToken: "secret" } }, SERVER_URL, options);
-    expect(getAuthEntry("key-rotation", options)?.tokens?.accessToken).toBe("secret");
+    expect(getAuthEntry("key-rotation", SERVER_URL, options)?.tokens?.accessToken).toBe("secret");
     process.env.PI_MCP_ADAPTER_OAUTH_FILE_KEY = rotatedKey;
-    expect(() => getAuthEntry("key-rotation", options)).toThrow(OAuthCredentialStoreError);
+    expect(() => getAuthEntry("key-rotation", SERVER_URL, options)).toThrow(OAuthCredentialStoreError);
     delete process.env.PI_MCP_ADAPTER_OAUTH_FILE_KEY;
     expect(inspectAuthForUrl("key-rotation", SERVER_URL, options).status).toBe("unavailable");
   });
@@ -166,29 +175,29 @@ describe("encrypted OAuth credential file store", () => {
   it("evicts every cached key generation after removal", () => {
     delete process.env.PI_MCP_ADAPTER_DISABLE_AUTH_CACHE;
     saveAuthEntry("remove-generations", { tokens: { accessToken: "secret" } }, SERVER_URL, options);
-    expect(getAuthEntry("remove-generations", options)?.tokens?.accessToken).toBe("secret");
+    expect(getAuthEntry("remove-generations", SERVER_URL, options)?.tokens?.accessToken).toBe("secret");
 
     process.env.PI_MCP_ADAPTER_OAUTH_FILE_KEY = rotatedKey;
-    clearAllCredentials("remove-generations", options);
+    clearAllCredentials("remove-generations", SERVER_URL, options);
     expect(existsSync(credentialPath("remove-generations"))).toBe(false);
 
     process.env.PI_MCP_ADAPTER_OAUTH_FILE_KEY = key;
-    expect(getAuthEntry("remove-generations", options)).toBeUndefined();
+    expect(getAuthEntry("remove-generations", SERVER_URL, options)).toBeUndefined();
   });
 
   it("does not evict a different NUL-containing server name", () => {
     delete process.env.PI_MCP_ADAPTER_DISABLE_AUTH_CACHE;
     const cachedServer = "x\0bar";
     saveAuthEntry(cachedServer, { tokens: { accessToken: "cached-secret" } }, SERVER_URL, options);
-    expect(getAuthEntry(cachedServer, options)?.tokens?.accessToken).toBe("cached-secret");
+    expect(getAuthEntry(cachedServer, SERVER_URL, options)?.tokens?.accessToken).toBe("cached-secret");
     rmSync(dirname(credentialPath(cachedServer)), { recursive: true });
     expect(existsSync(credentialPath(cachedServer))).toBe(false);
 
     process.env.PI_MCP_ADAPTER_OAUTH_FILE_KEY = rotatedKey;
-    clearAllCredentials("bar", options);
+    clearAllCredentials("bar", SERVER_URL, options);
 
     process.env.PI_MCP_ADAPTER_OAUTH_FILE_KEY = key;
-    expect(getAuthEntry(cachedServer, options)?.tokens?.accessToken).toBe("cached-secret");
+    expect(getAuthEntry(cachedServer, SERVER_URL, options)?.tokens?.accessToken).toBe("cached-secret");
   });
 
   it("rejects tampered ciphertext", () => {
@@ -226,7 +235,7 @@ describe("encrypted OAuth credential file store", () => {
     const legacyPath = getAuthEntryFilePath("legacy", { baseDir: join(agentDir, "legacy") });
     mkdirSync(dirname(legacyPath), { recursive: true });
     writeFileSync(legacyPath, JSON.stringify({ tokens: { accessToken: "legacy" }, serverUrl: SERVER_URL }));
-    expect(getAuthEntry("legacy", options)).toBeUndefined();
+    expect(getAuthEntry("legacy", SERVER_URL, options)).toBeUndefined();
     expect(existsSync(legacyPath)).toBe(true);
   });
 
@@ -236,7 +245,7 @@ describe("encrypted OAuth credential file store", () => {
     expect(lstatSync(path).mode & 0o777).toBe(0o600);
     chmodSync(path, 0o644);
     resetAuthEntryCache();
-    expect(() => getAuthEntry("permissions", options)).toThrow(OAuthCredentialStoreError);
+    expect(() => getAuthEntry("permissions", SERVER_URL, options)).toThrow(OAuthCredentialStoreError);
   });
 
   it.runIf(process.platform !== "win32")("rejects regular and dangling symlink destinations for every operation", () => {
@@ -245,15 +254,15 @@ describe("encrypted OAuth credential file store", () => {
     const symlinkPath = credentialPath("symlink");
     mkdirSync(dirname(symlinkPath), { recursive: true });
     symlinkSync(target, symlinkPath);
-    expect(() => getAuthEntry("symlink", options)).toThrow(OAuthCredentialStoreError);
+    expect(() => getAuthEntry("symlink", SERVER_URL, options)).toThrow(OAuthCredentialStoreError);
 
     for (const operation of ["read", "remove", "write"] as const) {
       const server = `dangling-${operation}`;
       const path = credentialPath(server);
       mkdirSync(dirname(path), { recursive: true });
       symlinkSync(join(agentDir, "missing-target"), path);
-      if (operation === "read") expect(() => getAuthEntry(server, options)).toThrow(OAuthCredentialStoreError);
-      if (operation === "remove") expect(() => clearAllCredentials(server, options)).toThrow(OAuthCredentialStoreError);
+      if (operation === "read") expect(() => getAuthEntry(server, SERVER_URL, options)).toThrow(OAuthCredentialStoreError);
+      if (operation === "remove") expect(() => clearAllCredentials(server, SERVER_URL, options)).toThrow(OAuthCredentialStoreError);
       if (operation === "write") expect(() => saveAuthEntry(server, { tokens: { accessToken: "secret" } }, SERVER_URL, options)).toThrow(OAuthCredentialStoreError);
       expect(lstatSync(path).isSymbolicLink()).toBe(true);
     }
@@ -296,7 +305,7 @@ describe("mcp-auth storage paths", () => {
       const token = `token-${index}`;
       saveAuthEntry(name, { tokens: { accessToken: token } }, "https://example.com/mcp");
 
-      expect(getAuthEntry(name)?.tokens?.accessToken).toBe(token);
+      expect(getAuthEntry(name, "https://example.com/mcp")?.tokens?.accessToken).toBe(token);
       const filePath = getAuthEntryFilePath(name);
       const rel = relative(authDir, filePath);
       expect(rel.startsWith("..")).toBe(false);
@@ -320,10 +329,10 @@ describe("mcp-auth storage paths", () => {
     mkdirSync(dirname(filePath), { recursive: true });
     writeFileSync(filePath, JSON.stringify({ tokens: { accessToken: "legacy-token" }, serverUrl: "https://example.com/mcp" }), "utf-8");
 
-    expect(getAuthEntry("configured", options)?.tokens?.accessToken).toBe("legacy-token");
+    expect(getAuthEntry("configured", "https://example.com/mcp", options)?.tokens?.accessToken).toBe("legacy-token");
     expect(filePath.startsWith(join(project, ".pi", "oauth"))).toBe(true);
     expect(existsSync(filePath)).toBe(false);
-    expect(getAuthEntry("configured", options)?.tokens?.accessToken).toBe("legacy-token");
+    expect(getAuthEntry("configured", "https://example.com/mcp", options)?.tokens?.accessToken).toBe("legacy-token");
     rmSync(project, { recursive: true, force: true });
   });
 
@@ -338,7 +347,7 @@ describe("mcp-auth storage paths", () => {
     expect(inspectAuthForUrl("status-only", "https://example.com/mcp").status).toBe("present");
     expect(existsSync(filePath)).toBe(true);
 
-    expect(getAuthEntry("status-only")?.tokens?.accessToken).toBe("legacy-token");
+    expect(getAuthEntry("status-only", "https://example.com/mcp")?.tokens?.accessToken).toBe("legacy-token");
     expect(existsSync(filePath)).toBe(false);
   });
 
@@ -352,8 +361,8 @@ describe("mcp-auth storage paths", () => {
     saveAuthEntry("same-server", { tokens: { accessToken: "token-a" } }, "https://example.com/mcp", optionsA);
     saveAuthEntry("same-server", { tokens: { accessToken: "token-b" } }, "https://example.com/mcp", optionsB);
 
-    expect(getAuthEntry("same-server", optionsA)?.tokens?.accessToken).toBe("token-b");
-    expect(getAuthEntry("same-server", optionsB)?.tokens?.accessToken).toBe("token-b");
+    expect(getAuthEntry("same-server", "https://example.com/mcp", optionsA)?.tokens?.accessToken).toBe("token-b");
+    expect(getAuthEntry("same-server", "https://example.com/mcp", optionsB)?.tokens?.accessToken).toBe("token-b");
     rmSync(projectA, { recursive: true, force: true });
     rmSync(projectB, { recursive: true, force: true });
   });
@@ -374,7 +383,7 @@ describe("mcp-auth storage paths", () => {
     const accessToken = accessTokenForSerializedLength(9 * 1024);
     saveAuthEntry("large-entry", { tokens: { accessToken } }, SERVER_URL);
 
-    expect(getAuthEntry("large-entry")?.tokens?.accessToken).toBe(accessToken);
+    expect(getAuthEntry("large-entry", SERVER_URL)?.tokens?.accessToken).toBe(accessToken);
     const entries = getTestAuthSecretStoreEntries();
     if (process.platform === "win32") {
       const manifestEntry = entries.find(([account]) => !account.includes(".chunk."));
@@ -402,7 +411,7 @@ describe("mcp-auth storage paths", () => {
       const accessToken = accessTokenForSerializedLength(payloadLength);
       saveAuthEntry(serverName, { tokens: { accessToken } }, SERVER_URL);
 
-      expect(getAuthEntry(serverName)?.tokens?.accessToken).toBe(accessToken);
+      expect(getAuthEntry(serverName, SERVER_URL)?.tokens?.accessToken).toBe(accessToken);
       const entries = getTestAuthSecretStoreEntries();
       expect(entries.every(([, payload]) => payload.length <= AUTH_SECRET_VALUE_LIMIT)).toBe(true);
       expect(entries.some(([account]) => account.includes(".chunk."))).toBe(chunked);
@@ -429,7 +438,7 @@ describe("mcp-auth storage paths", () => {
     }
 
     resetAuthEntryCache();
-    expect(getAuthEntry("unicode-boundary")?.tokens?.accessToken).toBe(accessToken);
+    expect(getAuthEntry("unicode-boundary", SERVER_URL)?.tokens?.accessToken).toBe(accessToken);
   });
 
   it("persists records that exceed the strictest per-value store limit", () => {
@@ -438,7 +447,7 @@ describe("mcp-auth storage paths", () => {
 
     saveAuthEntry("size-limited-large", { tokens: { accessToken } }, "https://example.com/mcp");
 
-    expect(getAuthEntry("size-limited-large")?.tokens?.accessToken).toBe(accessToken);
+    expect(getAuthEntry("size-limited-large", "https://example.com/mcp")?.tokens?.accessToken).toBe(accessToken);
     expect(getTestAuthSecretStoreEntries().every(([, payload]) => payload.length <= AUTH_SECRET_VALUE_LIMIT)).toBe(true);
   });
 
@@ -450,7 +459,7 @@ describe("mcp-auth storage paths", () => {
 
     saveAuthEntry("size-limited-boundary", { tokens: { accessToken } }, "https://example.com/mcp");
 
-    expect(getAuthEntry("size-limited-boundary")?.tokens?.accessToken).toBe(accessToken);
+    expect(getAuthEntry("size-limited-boundary", "https://example.com/mcp")?.tokens?.accessToken).toBe(accessToken);
     expect(getTestAuthSecretStoreEntries().every(([, payload]) => payload.length <= AUTH_SECRET_VALUE_LIMIT)).toBe(true);
   });
 
@@ -459,7 +468,7 @@ describe("mcp-auth storage paths", () => {
 
     saveAuthEntry("size-limited-small", { tokens: { accessToken: "small" } }, "https://example.com/mcp");
 
-    expect(getAuthEntry("size-limited-small")?.tokens?.accessToken).toBe("small");
+    expect(getAuthEntry("size-limited-small", "https://example.com/mcp")?.tokens?.accessToken).toBe("small");
     const entries = getTestAuthSecretStoreEntries();
     expect(entries).toHaveLength(1);
     expect(entries[0][0]).not.toContain(".chunk.");
@@ -470,7 +479,7 @@ describe("mcp-auth storage paths", () => {
     saveAuthEntry("size-limited-remove", { tokens: { accessToken: "x".repeat(5000) } }, "https://example.com/mcp");
     expect(getTestAuthSecretStoreEntries().some(([account]) => account.includes(".chunk."))).toBe(true);
 
-    clearAllCredentials("size-limited-remove");
+    clearAllCredentials("size-limited-remove", "https://example.com/mcp");
 
     expect(getTestAuthSecretStoreEntries()).toHaveLength(0);
   });
@@ -497,7 +506,7 @@ describe("mcp-auth storage paths", () => {
     resetAuthEntryCache();
     expect(inspectAuthForUrl("corrupt-chunk", SERVER_URL).status).toBe("unavailable");
     expect(getTestAuthSecretStoreEntries()).toEqual(corruptedEntries);
-    expect(() => getAuthEntry("corrupt-chunk")).toThrow(/read OAuth credentials/);
+    expect(() => getAuthEntry("corrupt-chunk", SERVER_URL)).toThrow(/read OAuth credentials/);
     expect(getTestAuthSecretStoreEntries()).toEqual(corruptedEntries);
   });
 
@@ -507,7 +516,7 @@ describe("mcp-auth storage paths", () => {
     const storedAccounts = getTestAuthSecretStoreEntries().map(([account]) => account);
     expect(storedAccounts.some(account => account.includes(".chunk."))).toBe(true);
 
-    clearAllCredentials("large-remove");
+    clearAllCredentials("large-remove", "https://example.com/mcp");
 
     const remainingAccounts = new Set(getTestAuthSecretStoreEntries().map(([account]) => account));
     expect(storedAccounts.every(account => !remainingAccounts.has(account))).toBe(true);
@@ -520,7 +529,7 @@ describe("mcp-auth storage paths", () => {
 
     saveAuthEntry("large-to-small", { tokens: { accessToken: "small" } }, "https://example.com/mcp");
 
-    expect(getAuthEntry("large-to-small")?.tokens?.accessToken).toBe("small");
+    expect(getAuthEntry("large-to-small", "https://example.com/mcp")?.tokens?.accessToken).toBe("small");
     const entries = getTestAuthSecretStoreEntries();
     expect(entries).toHaveLength(1);
     expect(entries[0][0]).not.toContain(".chunk.");
@@ -539,7 +548,7 @@ describe("mcp-auth storage paths", () => {
     expect(getTestAuthSecretStoreEntries().some(([account]) => account.includes(".chunk."))).toBe(true);
     expect(getTestAuthSecretStoreEntries()).toHaveLength(before);
 
-    expect(getAuthEntry("status-chunks")?.tokens?.accessToken).toBe(accessToken);
+    expect(getAuthEntry("status-chunks", "https://example.com/mcp")?.tokens?.accessToken).toBe(accessToken);
     const compacted = getTestAuthSecretStoreEntries();
     expect(compacted).toHaveLength(1);
     expect(compacted[0][0]).not.toContain(".chunk.");
@@ -554,7 +563,7 @@ describe("mcp-auth storage paths", () => {
 
     process.env.PI_MCP_ADAPTER_TEST_AUTH_STORE = "writefailing";
     resetAuthEntryCache();
-    expect(() => getAuthEntry("failed-compaction")).toThrow(/write OAuth credentials/);
+    expect(() => getAuthEntry("failed-compaction", SERVER_URL)).toThrow(/write OAuth credentials/);
     expect(getTestAuthSecretStoreEntries()).toEqual(before);
     expect(inspectAuthForUrl("failed-compaction", SERVER_URL).status).toBe("present");
   });
@@ -602,11 +611,11 @@ if (input.operation === 'read') {
     const accessToken = "x".repeat(5000);
     saveAuthEntry("recovered", { tokens: { accessToken } }, "https://example.com/mcp");
 
-    expect(getAuthEntry("recovered")?.tokens?.accessToken).toBe(accessToken);
+    expect(getAuthEntry("recovered", "https://example.com/mcp")?.tokens?.accessToken).toBe(accessToken);
 
-    clearAllCredentials("recovered");
+    clearAllCredentials("recovered", "https://example.com/mcp");
 
-    expect(getAuthEntry("recovered")).toBeUndefined();
+    expect(getAuthEntry("recovered", "https://example.com/mcp")).toBeUndefined();
     expect(JSON.parse(readFileSync(storePath, "utf8"))).toEqual({});
     rmSync(harnessDir, { recursive: true, force: true });
   });
@@ -622,7 +631,7 @@ if (input.operation === 'read') {
     process.env.PI_MCP_ADAPTER_KEYRING_RECOVERY_KEYCTL = keyctlPath;
     process.env.PI_MCP_ADAPTER_FAKE_KEYRING_STORE = storePath;
 
-    expect(() => getAuthEntry("generic-unavailable")).toThrow(/OS secure credential store/);
+    expect(() => getAuthEntry("generic-unavailable", SERVER_URL)).toThrow(/OS secure credential store/);
     expect(existsSync(storePath)).toBe(false);
     rmSync(harnessDir, { recursive: true, force: true });
   });

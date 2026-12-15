@@ -9,8 +9,8 @@ import { getAuthEntry } from "./mcp-auth.ts";
  * Persistent credentials are read from the OS secure credential store. Legacy
  * plaintext entries are imported through mcp-auth.ts before this returns.
  */
-export function getStoredTokens(serverName: string): OAuthTokens | undefined {
-  const tokens = getAuthEntry(serverName)?.tokens;
+export function getStoredTokens(serverName: string, serverUrl: string): OAuthTokens | undefined {
+  const tokens = getAuthEntry(serverName, serverUrl)?.tokens;
   if (!tokens) return undefined;
 
   if (tokens.expiresAt !== undefined && tokens.expiresAt < Date.now() / 1000) {

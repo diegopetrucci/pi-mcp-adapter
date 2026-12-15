@@ -182,8 +182,8 @@ describe("importing sign-ins from Pi's built-in MCP", () => {
       // Simulate an external process: the store gains the entry while this process caches absence.
       saveAuthEntry("docs", { tokens: { accessToken: "external-access" } }, "https://docs.example/mcp");
       const external = getTestAuthSecretStoreEntries();
-      removeAuthEntry("docs");
-      expect(getAuthEntry("docs")).toBeUndefined(); // cached absence
+      removeAuthEntry("docs", "https://docs.example/mcp");
+      expect(getAuthEntry("docs", "https://docs.example/mcp")).toBeUndefined(); // cached absence
       for (const [account, payload] of external) setTestAuthSecretStoreEntry(account, payload);
       return IMPORT;
     });

@@ -29,11 +29,11 @@ describe("clearOAuthStateIfAsync judges the persisted state with a fresh read", 
 
   it("keeps a newer oauthState written externally while the cleanup was queued", async () => {
     await saveAuthEntryAsync("srv", { tokens: { accessToken: "a" }, oauthState: "old" }, URL_);
-    await getAuthEntryAsync("srv"); // warm the cache with oauthState "old"
+    await getAuthEntryAsync("srv", URL_); // warm the cache with oauthState "old"
 
     let release!: () => void;
     const blocker = runKeyringJob({ lane: "native", key: "srv", mutates: true }, () => new Promise<void>((resolve) => { release = resolve; }));
-    const cleanup = clearOAuthStateIfAsync("srv", "old");
+    const cleanup = clearOAuthStateIfAsync("srv", URL_, "old");
 
     // Another process starts a new flow while the cleanup waits in the queue.
     const [account] = getTestAuthSecretStoreEntries()[0]!;
@@ -42,7 +42,7 @@ describe("clearOAuthStateIfAsync judges the persisted state with a fresh read", 
     await blocker;
     await cleanup;
 
-    const entry = await getAuthEntryAsync("srv", undefined, {}, { migrateLegacy: false } as never);
+    const entry = await getAuthEntryAsync("srv", URL_, undefined, {}, { migrateLegacy: false } as never);
     expect(entry?.oauthState).toBe("new");
   });
 });

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- TLH fork: OAuth credentials are now stored per server name **and exact resolved server URL** instead of per server name, so two servers with the same name but different URLs (for example the same name defined in two projects) no longer overwrite each other's sign-in. The credential account is `v2-sha256-<sha256(JSON.stringify([name, url]))>` for the OS credential store, the Linux keyctl recovery path, and the encrypted-file store; the URL is used verbatim, without normalization. Logout resolves the URL first and clears only the configured endpoint's entry (and matching legacy plaintext); if the URL cannot be resolved, logout stops with an error that does not include the URL, without disconnecting the server or clearing anything. The logout message now says credentials were cleared "at its configured endpoint". Upstream v7.0.1 still keys OAuth credentials by server name only.
+- TLH fork: **one-time re-sign-in for existing name-keyed secure entries.** Existing name-keyed secure entries (and encrypted files) are not read, imported, changed, or deleted, so each OAuth server that had one needs a fresh `/mcp-auth <server>` after upgrading (matching legacy plaintext can still be imported, see below). Older adapter versions keep using their own entries, so sign-ins in old and new versions are independent and logging out in one does not log out the other. Returning to a previously used URL reuses its retained entry if it is still there. Old name-keyed entries and entries for previously used URLs stay until removed manually (see [docs/auth.md](docs/auth.md#token-storage) for the Keychain service/account and a macOS example).
+- TLH fork: legacy plaintext `tokens.json` (still at the name-keyed path) is imported into the URL-scoped entry only when its stored `serverUrl` exactly matches, on a migrating read. A matching plaintext file is also deleted when a migrating read finds the URL-scoped entry in the credential store (a cache hit skips this) and on same-URL saves, because the new entry supersedes it. Plaintext with a missing or different `serverUrl` is never imported or deleted (its token fields are not even validated), status checks and `getAuthStatus` may read a matching file but never import, write, or delete it, and the plaintext directory is removed only when empty. The URL check and the file removal are separate filesystem operations, not an atomic cross-process guarantee.
+
+### Known limitations
+
+- TLH fork: the stored bearer-token store is still keyed by server name only, and in-process OAuth revocation and pending-auth tracking are still keyed by server name.
+
 ## [5.3.0] - 2026-12-01
 
 ### Changed
@@ -21,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - TLH fork: bearer `!cmd` and `requestHeadersCommand` launch their command asynchronously (`spawn`), but `!cmd` values in HTTP headers and a configured OAuth `clientSecret` of `!cmd` still run synchronously through `spawnSync` (`utils.ts`), so such a command that itself touches the Keychain can still block the TUI. Endpoint diagnostics after a failed attempt are not abortable and can delay cancellation by a few seconds.
 - TLH fork: credential jobs queued by a provider are bound to the runtime signal, not to the individual connect attempt. Cancelling or replacing one connection can leave a queued job that still runs (and may show an OS prompt or migrate credentials) after `connect()` has rejected; the job's OAuth authority fence still prevents writes after logout or session replacement.
 - TLH fork: the startup Pi sign-in offer (separate from server connections) can still probe the credential store at startup in interactive sessions.
-- TLH fork: some credential reads are still synchronous: `/mcp` panel auth status, `getAuthStatus`, `getOAuthState` in the interactive callback path, and the public sync read exports (for example `inspectMcpOAuthTokensForUrl`). The `/mcp` panel "import sign-ins from Pi" action returns a busy error while a credential job for that server is in flight.
+- TLH fork: some credential reads are still synchronous: `/mcp` panel auth status, `getOAuthState` in the interactive callback path, and the public sync read exports (for example `inspectMcpOAuthTokensForUrl`). The `/mcp` panel "import sign-ins from Pi" action returns a busy error while a credential job for that server is in flight.
 
 ### TLH fork notes - v5.3.0
 

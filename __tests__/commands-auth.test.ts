@@ -192,6 +192,7 @@ describe("authenticateServer", () => {
 
     expect(result).toEqual({ ok: false, message: "simulated secure credential store unavailable" });
     expect(events).toEqual(["close", "remove"]);
+    expect(mocks.removeAuth).toHaveBeenLastCalledWith("sentry", "https://mcp.sentry.dev/mcp", expect.objectContaining({ authStorageOptions: {} }));
     expect(connected).toBe(false);
     expect(ui.notify).toHaveBeenCalledWith(
       'Failed to clear OAuth credentials for "sentry": simulated secure credential store unavailable',
@@ -223,6 +224,39 @@ describe("authenticateServer", () => {
       'Failed to close OAuth server "sentry"; credentials were not cleared: close failed',
       "error",
     );
+  });
+
+  it.each([
+    ["an unresolvable", { url: "${LOGOUT_TEST_SECRET_URL}", auth: "oauth" }, "invalid or unresolvable URL"],
+    ["a missing", { auth: "oauth" }, "no URL configured"],
+  ])("refuses logout without closing or clearing when the server has %s URL", async (_label, definition, expected) => {
+    const secretValue = "not-a-url-secret-token-123";
+    const originalSecret = process.env.LOGOUT_TEST_SECRET_URL;
+    process.env.LOGOUT_TEST_SECRET_URL = secretValue;
+    mocks.removeAuth.mockClear();
+    const ui = { notify: vi.fn() };
+    const close = vi.fn();
+    const { logoutServer } = await import("../commands.ts");
+
+    try {
+      const result = await logoutServer("sentry", {
+        config: { mcpServers: { sentry: definition } },
+        authStorageOptions: {},
+        manager: { close },
+      } as any, { hasUI: true, mode: "tui", ui } as any);
+
+      expect(result.ok).toBe(false);
+      expect(result.message).toContain(expected);
+      expect(close).not.toHaveBeenCalled();
+      expect(mocks.removeAuth).not.toHaveBeenCalled();
+      const surfaced = JSON.stringify([result, ui.notify.mock.calls]);
+      expect(surfaced).not.toContain(secretValue);
+      expect(surfaced).not.toContain("LOGOUT_TEST_SECRET_URL");
+      expect(ui.notify).toHaveBeenCalledWith(result.message, "error");
+    } finally {
+      if (originalSecret === undefined) delete process.env.LOGOUT_TEST_SECRET_URL;
+      else process.env.LOGOUT_TEST_SECRET_URL = originalSecret;
+    }
   });
 
   it("puts the OAuth link in the paste prompt without a confirmation", async () => {

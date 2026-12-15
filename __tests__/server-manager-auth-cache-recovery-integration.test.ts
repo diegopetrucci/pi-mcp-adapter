@@ -97,7 +97,7 @@ describe("auth cache recovery with the real OAuth provider", () => {
   it("evicts after an explicit OAuth 401 so the provider reloads an external rotation", async () => {
     const { McpServerManager } = await import("../server-manager.ts");
     saveAuthEntry("explicit", { tokens: { accessToken: "old" } }, SERVER_URL);
-    expect(getAuthEntry("explicit")?.tokens?.accessToken).toBe("old");
+    expect(getAuthEntry("explicit", SERVER_URL)?.tokens?.accessToken).toBe("old");
     writeBehindTheCache("explicit", "new");
     mocks.connectSteps.push(() => { throw unauthorized(); });
 
@@ -109,7 +109,7 @@ describe("auth cache recovery with the real OAuth provider", () => {
   it("uses stored credentials for an implicit OAuth connection and evicts after a 401", async () => {
     const { McpServerManager } = await import("../server-manager.ts");
     saveAuthEntry("implicit", { tokens: { accessToken: "old" } }, SERVER_URL);
-    expect(getAuthEntry("implicit")?.tokens?.accessToken).toBe("old");
+    expect(getAuthEntry("implicit", SERVER_URL)?.tokens?.accessToken).toBe("old");
     writeBehindTheCache("implicit", "new");
     mocks.connectSteps.push(() => { throw unauthorized(); });
 
@@ -123,7 +123,7 @@ describe("auth cache recovery with the real OAuth provider", () => {
 
   it("invalidates a stale absent cache before using newly stored implicit OAuth credentials", async () => {
     const { McpServerManager } = await import("../server-manager.ts");
-    expect(getAuthEntry("appearing")?.tokens).toBeUndefined();
+    expect(getAuthEntry("appearing", SERVER_URL)?.tokens).toBeUndefined();
     writeBehindTheCache("appearing", "new");
 
     const manager = new McpServerManager();
@@ -136,7 +136,7 @@ describe("auth cache recovery with the real OAuth provider", () => {
   it("keeps concurrent recovery connects single-flight", async () => {
     const { McpServerManager } = await import("../server-manager.ts");
     saveAuthEntry("shared", { tokens: { accessToken: "old" } }, SERVER_URL);
-    expect(getAuthEntry("shared")?.tokens?.accessToken).toBe("old");
+    expect(getAuthEntry("shared", SERVER_URL)?.tokens?.accessToken).toBe("old");
     writeBehindTheCache("shared", "new");
     let release!: () => void;
     let entered!: () => void;

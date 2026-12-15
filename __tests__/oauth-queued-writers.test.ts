@@ -90,7 +90,7 @@ describe("remaining OAuth credential writers go through the queue", () => {
     await hold.started;
 
     let done = false;
-    const logout = removeAuth("s").then(() => { done = true; });
+    const logout = removeAuth("s", URL_).then(() => { done = true; });
     await tick(); await tick();
     expect(done).toBe(false);
     hold.release();
@@ -98,12 +98,12 @@ describe("remaining OAuth credential writers go through the queue", () => {
     await logout;
     expect(done).toBe(true);
     expect(backing.size).toBe(0);
-    expect(await getAuthEntryAsync("s")).toBeUndefined();
+    expect(await getAuthEntryAsync("s", URL_)).toBeUndefined();
 
     await saveAuthEntryAsync("s", { tokens: { accessToken: "new-login" } }, URL_);
     await old.saveTokens({ access_token: "stale", token_type: "Bearer" }).catch(() => {});
     await old.invalidateCredentials("all").catch(() => {});
-    expect((await getAuthEntryAsync("s"))?.tokens?.accessToken).toBe("new-login");
+    expect((await getAuthEntryAsync("s", URL_))?.tokens?.accessToken).toBe("new-login");
     expect(syncCalls).toEqual([]);
   });
 
@@ -111,13 +111,13 @@ describe("remaining OAuth credential writers go through the queue", () => {
     await saveAuthEntryAsync("s", { serverUrl: URL_ }, URL_);
     resetAuthEntryCache();
     const hold = gate("get");
-    const first = getAuthEntryAsync("s");
+    const first = getAuthEntryAsync("s", URL_);
     await hold.started;
     const tokens = updateMcpOAuthTokensForUrl("s", URL_, { accessToken: "tok" });
     const client = updateClientInfoAsync("s", { clientId: "cid" }, URL_);
     hold.release();
     await Promise.all([first, tokens, client]);
-    const entry = await getAuthEntryAsync("s");
+    const entry = await getAuthEntryAsync("s", URL_);
     expect(entry?.tokens?.accessToken).toBe("tok");
     expect(entry?.clientInfo?.clientId).toBe("cid");
     expect(syncCalls).toEqual([]);
@@ -135,7 +135,7 @@ describe("remaining OAuth credential writers go through the queue", () => {
     await saveAuthEntryAsync("other", { serverUrl: URL_ }, URL_);
     const hold = gate("get");
     resetAuthEntryCache();
-    const pending = getAuthEntryAsync("s");
+    const pending = getAuthEntryAsync("s", URL_);
     await hold.started;
     expect(() => importPiSignIn(candidate, {})).toThrow(/busy/i);
     expect(syncCalls).toEqual([]);
@@ -169,7 +169,7 @@ describe("remaining OAuth credential writers go through the queue", () => {
 
     it("imports through the queue with no sync Entry calls", async () => {
       await offerPiSignInImports(ctx(), config);
-      expect((await getAuthEntryAsync("s"))?.tokens?.accessToken).toBe("pi-token");
+      expect((await getAuthEntryAsync("s", URL_))?.tokens?.accessToken).toBe("pi-token");
       expect(syncCalls).toEqual([]);
     });
 
@@ -185,14 +185,14 @@ describe("remaining OAuth credential writers go through the queue", () => {
       provided = updateTokensAsync("s", { accessToken: "provider-token" }, URL_);
       hold.release();
       await Promise.all([offer, provided]);
-      expect((await getAuthEntryAsync("s"))?.tokens?.accessToken).toBe("provider-token");
+      expect((await getAuthEntryAsync("s", URL_))?.tokens?.accessToken).toBe("provider-token");
       expect(syncCalls).toEqual([]);
     });
 
     it("does not import over existing credentials", async () => {
       await saveAuthEntryAsync("s", { tokens: { accessToken: "mine" } }, URL_);
       await offerPiSignInImports(ctx(), config);
-      expect((await getAuthEntryAsync("s"))?.tokens?.accessToken).toBe("mine");
+      expect((await getAuthEntryAsync("s", URL_))?.tokens?.accessToken).toBe("mine");
     });
   });
 });

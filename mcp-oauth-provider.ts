@@ -422,7 +422,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
       invalidateAuthEntryCache(this.serverName)
     }
     const issuer = this.discoveredIssuer
-    const observedEntry = await getAuthEntryAsync(this.serverName, this.storageOptions, this.authGuard)
+    const observedEntry = await getAuthEntryAsync(this.serverName, this.serverUrl, this.storageOptions, this.authGuard)
     const stored = observedEntry?.serverUrl && observedEntry.serverUrl === this.serverUrl ? observedEntry : undefined
     this.throwIfInactive()
     this.assertStoredIssuerBindings(stored, issuer)
@@ -805,7 +805,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
         this.lastObservedClientId = undefined
         this.lastSavedAccessToken = undefined
         this.pendingAuthAccessToken = undefined
-        await clearAllCredentialsAsync(this.serverName, this.storageOptions, this.authGuard)
+        await clearAllCredentialsAsync(this.serverName, this.serverUrl, this.storageOptions, this.authGuard)
         break
       case "client":
         // Dynamic client registrations share the same credential-store entry as
@@ -830,7 +830,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
         invalidateAuthEntryCache(this.serverName)
         break
       case "verifier":
-        await clearCodeVerifierAsync(this.serverName, this.storageOptions, this.authGuard)
+        await clearCodeVerifierAsync(this.serverName, this.serverUrl, this.storageOptions, this.authGuard)
         break
       case "discovery":
         this.flowDiscoveryState = undefined

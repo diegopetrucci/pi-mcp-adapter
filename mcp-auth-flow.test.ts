@@ -103,7 +103,7 @@ describe("mcp-auth-flow", () => {
 
   describe("getAuthStatus", () => {
     it("should return 'not_authenticated' when no tokens", async () => {
-      const status = await getAuthStatus("status-test-none")
+      const status = await getAuthStatus("status-test-none", "https://api.example.com/mcp")
       assert.strictEqual(status, "not_authenticated")
     })
 
@@ -111,9 +111,9 @@ describe("mcp-auth-flow", () => {
       await updateTokens("status-test-ok", {
         accessToken: "token",
         expiresAt: Date.now() / 1000 + 3600, // 1 hour from now
-      })
+      }, "https://api.example.com/mcp")
 
-      const status = await getAuthStatus("status-test-ok")
+      const status = await getAuthStatus("status-test-ok", "https://api.example.com/mcp")
       assert.strictEqual(status, "authenticated")
     })
 
@@ -121,20 +121,20 @@ describe("mcp-auth-flow", () => {
       await updateTokens("status-test-expired", {
         accessToken: "token",
         expiresAt: Date.now() / 1000 - 3600, // 1 hour ago
-      })
+      }, "https://api.example.com/mcp")
 
-      const status = await getAuthStatus("status-test-expired")
+      const status = await getAuthStatus("status-test-expired", "https://api.example.com/mcp")
       assert.strictEqual(status, "expired")
     })
   })
 
   describe("removeAuth", () => {
     it("should remove all credentials", async () => {
-      await updateTokens("remove-test", { accessToken: "token" })
+      await updateTokens("remove-test", { accessToken: "token" }, "https://api.example.com/mcp")
 
-      await removeAuth("remove-test")
+      await removeAuth("remove-test", "https://api.example.com/mcp")
 
-      const status = await getAuthStatus("remove-test")
+      const status = await getAuthStatus("remove-test", "https://api.example.com/mcp")
       assert.strictEqual(status, "not_authenticated")
     })
   })
@@ -149,7 +149,7 @@ describe("mcp-auth-flow", () => {
       }, serverUrl)
 
       assert.strictEqual(await getValidToken(serverName, serverUrl), null)
-      clearAllCredentials(serverName)
+      clearAllCredentials(serverName, serverUrl)
     })
 
     it("should not attempt refresh or wipe credentials when stored client info is a config-pre-registered stub", async () => {
@@ -186,7 +186,7 @@ describe("mcp-auth-flow", () => {
       assert.strictEqual(entry?.tokens?.refreshToken, "refresh-token")
       assert.strictEqual(entry?.clientInfo?.clientId, "config-client")
 
-      clearAllCredentials(serverName)
+      clearAllCredentials(serverName, serverUrl)
     })
   })
 
@@ -550,7 +550,7 @@ describe("mcp-auth-flow", () => {
       assert.strictEqual(entry?.tokens?.accessToken, "expired-access")
       assert.strictEqual(entry?.clientInfo?.clientId, "registered-client")
 
-      clearAllCredentials(serverName)
+      clearAllCredentials(serverName, serverUrl)
     })
 
     it("should re-register the client on a stale redirect URI when no refresh token exists", async () => {
@@ -575,7 +575,7 @@ describe("mcp-auth-flow", () => {
       const entry = await getAuthForUrl(serverName, serverUrl)
       assert.strictEqual(entry?.clientInfo, undefined)
 
-      clearAllCredentials(serverName)
+      clearAllCredentials(serverName, serverUrl)
     })
   })
 })

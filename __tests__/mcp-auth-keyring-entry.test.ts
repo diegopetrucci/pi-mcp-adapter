@@ -66,9 +66,9 @@ describe("OAuth native keyring Entry reuse", () => {
     const entry = constructed.at(-1)!;
     expect(entry.service).toBe("pi-mcp-adapter.oauth");
     const count = constructed.length;
-    expect(getAuthEntry("one")?.tokens?.accessToken).toBe("first");
+    expect(getAuthEntry("one", url)?.tokens?.accessToken).toBe("first");
     backing.set(entry.account, payload("external"));
-    expect(getAuthEntry("one")?.tokens?.accessToken).toBe("external");
+    expect(getAuthEntry("one", url)?.tokens?.accessToken).toBe("external");
     expect(inspectAuthForUrl("one", url)).toMatchObject({ status: "present", entry: { tokens: { accessToken: "external" } } });
     expect(constructed).toHaveLength(count);
   });
@@ -79,9 +79,9 @@ describe("OAuth native keyring Entry reuse", () => {
     backing.set(stale.account, payload("new"));
     stale.failRead = true;
     const count = constructed.length;
-    expect(getAuthEntry("one")?.tokens?.accessToken).toBe("new");
+    expect(getAuthEntry("one", url)?.tokens?.accessToken).toBe("new");
     expect(constructed).toHaveLength(count + 1);
-    expect(getAuthEntry("one")?.tokens?.accessToken).toBe("new");
+    expect(getAuthEntry("one", url)?.tokens?.accessToken).toBe("new");
     expect(constructed).toHaveLength(count + 1);
   });
 
@@ -93,7 +93,7 @@ describe("OAuth native keyring Entry reuse", () => {
     const stale = constructed.at(-1)!;
     stale.failRead = true;
     let error: unknown;
-    try { getAuthEntry("one"); } catch (caught) { error = caught; }
+    try { getAuthEntry("one", url); } catch (caught) { error = caught; }
     expect(error).toBeInstanceOf(OAuthCredentialStoreError);
     expect((error as OAuthCredentialStoreError).cause).toBe(freshReadError);
     expect(constructed).toHaveLength(freshFailureAfter + 1);
@@ -101,13 +101,13 @@ describe("OAuth native keyring Entry reuse", () => {
   });
 
   it("reuses a healthy missing Entry and observes a later external write", () => {
-    expect(getAuthEntry("missing")).toBeUndefined();
+    expect(getAuthEntry("missing", url)).toBeUndefined();
     expect(constructed).toHaveLength(1);
-    expect(getAuthEntry("missing")).toBeUndefined();
+    expect(getAuthEntry("missing", url)).toBeUndefined();
     expect(constructed).toHaveLength(1);
     const account = constructed.at(-1)!.account;
     backing.set(account, payload("external"));
-    expect(getAuthEntry("missing")?.tokens?.accessToken).toBe("external");
+    expect(getAuthEntry("missing", url)?.tokens?.accessToken).toBe("external");
     expect(constructed).toHaveLength(1);
   });
 
@@ -118,10 +118,10 @@ describe("OAuth native keyring Entry reuse", () => {
     const second = constructed.at(-1)!;
     expect(second).not.toBe(first);
     const beforeRemove = constructed.length;
-    removeAuthEntry("one");
+    removeAuthEntry("one", url);
     expect(constructed.length).toBeGreaterThan(beforeRemove);
     const afterRemove = constructed.length;
-    expect(getAuthEntry("one")).toBeUndefined();
+    expect(getAuthEntry("one", url)).toBeUndefined();
     expect(constructed.length).toBe(afterRemove + 1);
   });
 
@@ -130,11 +130,11 @@ describe("OAuth native keyring Entry reuse", () => {
     saveAuthEntry("two", { tokens: { accessToken: "two" } }, url);
     expect(constructed[0]!.account).not.toBe(constructed.at(-1)!.account);
     const count = constructed.length;
-    getAuthEntry("one");
-    getAuthEntry("two");
+    getAuthEntry("one", url);
+    getAuthEntry("two", url);
     expect(constructed).toHaveLength(count);
     resetTestAuthSecretStore();
-    getAuthEntry("one");
+    getAuthEntry("one", url);
     expect(constructed).toHaveLength(count + 1);
   });
 });
