@@ -197,6 +197,8 @@ work is admitted after logout finishes. Explicit token updates made through the
 public API retain last-writer semantics. Separate Pi processes are intentionally
 not coordinated, so concurrent cross-process credential operations can still race.
 
+Logout clears only the entry for the server's currently configured endpoint (server name plus exact resolved URL), plus a matching legacy plaintext file (see [Token Storage](#token-storage)). The URL is resolved before the server is disconnected; if it cannot be resolved, logout stops with an error that does not include the URL, without disconnecting the server or clearing anything. Entries stored for other URLs of the same server name, including previously used URLs, are not touched.
+
 ## How It Works
 
 ### Authentication Flow
@@ -258,25 +260,39 @@ A Node.js HTTP server runs on a loopback callback endpoint and handles the activ
 
 ## Token Storage
 
-Persistent OAuth entries are stored per configured server name in the operating system credential store, using macOS Keychain, Windows Credential Manager, or Linux Secret Service/libsecret through `@napi-rs/keyring`. The stored entry contains tokens, dynamic client information, legacy verifier/state fields when present, and the server URL binding.
+Persistent OAuth entries are stored per configured server name **and exact resolved server URL** in the operating system credential store, using macOS Keychain, Windows Credential Manager, or Linux Secret Service/libsecret through `@napi-rs/keyring`. The stored entry contains tokens, dynamic client information, legacy verifier/state fields when present, and the server URL binding.
 
-Windows Credential Manager cannot hold a typical large OAuth JSON blob in one value, so payloads over 1,000 UTF-16 code units are stored as a manifest plus chunks; the size-limited test store uses the same representation. macOS Keychain and Linux Secret Service keep each record in one item, including ordinary 8–10 KiB records; if an unusually large record exceeds the native store's actual limit, that store error is surfaced. This avoids separate prompts for digest-addressed Keychain chunks. On macOS and Linux, the first ordinary read of a previously chunked record validates and rewrites it as one item before cleaning up its old chunks. Windows and the size-limited test store retain the chunked representation. Status inspection reads the existing representation but does not compact it; existing secure-record and legacy-plaintext cleanup semantics still apply.
+The credential account is derived from both the server name and the URL (`v2-sha256-<sha256(JSON.stringify([name, url]))>` under the Keychain service `pi-mcp-adapter.oauth`). The URL is used exactly as resolved, with no normalization, so two servers that share a name but have different URLs (for example the same name defined in two projects) keep separate sign-ins instead of overwriting each other, and any change to the URL, including a trailing slash, selects a different entry.
+
+**Upgrading requires one fresh sign-in for each OAuth server that has an existing name-keyed secure entry.** Those entries (account `sha256-<sha256(server name)>`) are not read, imported, changed, or deleted, so after upgrading each such server must be authenticated once with `/mcp-auth <server>`. Legacy plaintext `tokens.json` files are a separate case: a file that records the exact same URL can still be imported after the upgrade (see below). Older adapter versions keep using their own name-keyed entries, so sign-ins in old and new versions are independent: logging out in one does not log out the other. Returning to a URL you used before reuses its retained entry if it is still stored, with no new sign-in.
+
+Entries are never cleaned up automatically. Entries for URLs a server name used previously, and the old name-keyed entries, remain until you remove them manually. On macOS, for example, with a placeholder account:
+
+```
+security delete-generic-password -s pi-mcp-adapter.oauth -a <account>
+```
+
+where `<account>` is `sha256-<sha256 of the server name>` for an old name-keyed entry, or `v2-sha256-<sha256 of JSON.stringify([name, url])>` for a URL-scoped one. Other platforms use their own credential-store tooling with the same service and account values.
+
+Known limitations: the stored bearer-token store (`bearerTokenStore`) is still keyed by server name only, and in-process OAuth revocation (logout) and pending-authorization tracking are still keyed by server name, so within one Pi process they apply to every URL of that name.
+
+Windows Credential Manager cannot hold a typical large OAuth JSON blob in one value, so payloads over 1,000 UTF-16 code units are stored as a manifest plus chunks; the size-limited test store uses the same representation. macOS Keychain and Linux Secret Service keep each record in one item, including ordinary 8–10 KiB records; if an unusually large record exceeds the native store's actual limit, that store error is surfaced. This avoids separate prompts for digest-addressed Keychain chunks. On macOS and Linux, the first ordinary read of a previously chunked record validates and rewrites it as one item before cleaning up its old chunks. Windows and the size-limited test store retain the chunked representation. Status inspection reads the existing representation but does not compact it, and never writes or deletes anything (including legacy plaintext files).
 
 Credential-store access runs off the main thread in a serialized lane, so an OS prompt does not freeze the TUI; a started native operation cannot be cancelled, so an unanswered prompt holds later credential I/O (including logout) until answered. `lazy` and `lazy-keep-alive` servers using the OS store (`auth: "oauth"`, or `auth: "bearer"` with `bearerTokenStore: true` and no inline/env token) connect only on first use to avoid startup prompts; set `lifecycle: "eager"` or `"keep-alive"` to connect at startup (see [configuration](./configuration.md)). The adapter fails closed when the OS credential store is unavailable. On headless Linux, configure an unlocked Secret Service-compatible keyring before using persistent OAuth; the adapter does not silently fall back to plaintext token files. Windows OpenSSH network logons may report `ERROR_NO_SUCH_LOGON_SESSION` (1312) because Credential Manager has no credential set for that logon.
 
-For Windows OpenSSH/headless use, `settings.oauthCredentialStore: "encrypted-file"` explicitly selects an AES-256-GCM file store. It requires `PI_MCP_ADAPTER_OAUTH_FILE_KEY` to contain canonical base64 for exactly 32 random bytes; generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"` and inject it through an external secret mechanism. Never place the key in config or beside the ciphertext. One authenticated, versioned envelope is stored per hashed server account at `<Pi agent directory>/mcp-oauth-encrypted/sha256-<server-hash>/credentials.json`. The server URL and secrets appear only inside ciphertext, and account-bound authenticated data prevents copying an envelope to another account.
+For Windows OpenSSH/headless use, `settings.oauthCredentialStore: "encrypted-file"` explicitly selects an AES-256-GCM file store. It requires `PI_MCP_ADAPTER_OAUTH_FILE_KEY` to contain canonical base64 for exactly 32 random bytes; generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"` and inject it through an external secret mechanism. Never place the key in config or beside the ciphertext. One authenticated, versioned envelope is stored per hashed server-name-and-URL account at `<Pi agent directory>/mcp-oauth-encrypted/v2-sha256-<account-hash>/credentials.json`, where the hash covers the server name and exact URL as above. Two URLs for the same server name coexist; encrypted files written by older versions (`sha256-<server-hash>`) are ignored, so reauthenticate once after upgrading. The server URL and secrets appear only inside ciphertext, and account-bound authenticated data prevents copying an envelope to another account.
 
 Encrypted-file writes use private directory/file modes where supported and same-directory atomic replacement. POSIX modes are checked on reads, but they do not establish a Windows ACL; encryption with the external key is the confidentiality boundary. This backend never falls back to the OS store, reads `oauthDir` / `MCP_OAUTH_DIR`, or imports legacy plaintext. Reauthenticate after opting in. Key loss or rotation makes existing envelopes unreadable; remove them and reauthenticate with the new key.
 
 On Linux, if credential access fails because Pi inherited a revoked session keyring, the adapter makes one best-effort retry through `keyctl session - node <packaged helper>`. This lets explicit re-authentication write fresh credentials from a new session keyring without restarting a long-lived tmux or server process. The recovery path requires `keyctl` and `node` on `PATH`; missing, locked, or otherwise unavailable credential stores still fail closed.
 
-Complete credential entries are held in memory for the lifetime of the Pi process on every supported credential-store platform. The MCP SDK reads the access token before every outbound request, so caching avoids a credential-store lookup on each tool call; on Linux this specifically avoids overloading the Secret Service daemon. The cache is filled on the first read for a server and covers both present and absent entries. Authenticating, refreshing, and logging out all update it immediately, so credential changes made through Pi take effect at once. Status-panel inspection deliberately bypasses it and still reads the store directly.
+Complete credential entries are held in memory for the lifetime of the Pi process on every supported credential-store platform. The MCP SDK reads the access token before every outbound request, so caching avoids a credential-store lookup on each tool call; on Linux this specifically avoids overloading the Secret Service daemon. The cache is keyed per server name and URL, is filled on the first read for a server entry, and covers both present and absent entries. Authenticating, refreshing, and logging out all update it immediately, so credential changes made through Pi take effect at once. Status-panel inspection deliberately bypasses it and still reads the store directly.
 
 A credential changed or deleted by another process while Pi is running is not observed immediately. The affected server picks it up after the first credential-backed authentication failure in that `needs-auth` episode: Pi discards the cached entry, and the following read reloads from the credential store. Restarting Pi also clears the cache. Set `PI_MCP_ADAPTER_DISABLE_AUTH_CACHE=1` to turn the cache off entirely and restore a credential-store read per request.
 
-Older versions stored plaintext entries at `~/.pi/agent/mcp-oauth/sha256-<server-hash>/tokens.json`, or under `settings.oauthDir` / `MCP_OAUTH_DIR`. With the default OS backend, the first read after upgrade imports a valid legacy entry and removes the plaintext `tokens.json`. The encrypted-file backend leaves legacy files untouched. These directories are legacy import locations, not persistent credential stores or isolation namespaces.
+Older versions stored plaintext entries at `~/.pi/agent/mcp-oauth/sha256-<server-hash>/tokens.json`, or under `settings.oauthDir` / `MCP_OAUTH_DIR`; this location is still keyed by server name only. With the default OS backend, a migrating (non-status) read imports the plaintext entry into the URL-scoped secure entry **only when its stored `serverUrl` exactly equals the requested URL**. Once the import succeeds the plaintext `tokens.json` is removed. A matching plaintext file is also removed when a migrating read finds the URL-scoped entry in the credential store (a read served from the in-process cache skips this cleanup) and when the same server name and URL is saved, because the URL-scoped entry supersedes it; this is deliberate. A plaintext entry whose `serverUrl` is missing or different is never imported and never deleted, and its token fields are not validated, so it cannot be attributed to the wrong endpoint. A wholly unparseable file, or a file recording this URL with an invalid credential shape, makes migrating reads fail closed; a parseable file that records this URL is still removed by logout even if its token fields are invalid. Status checks (such as the `/mcp` panel and `getAuthStatus`) can read a matching plaintext file and report it as present, but never import, write, or delete it. The plaintext directory is removed only when it is empty afterwards. The URL check and the file removal are separate filesystem operations, so there is no atomic guarantee against another process changing the file in between. The encrypted-file backend leaves legacy files untouched. These directories are legacy import locations, not persistent credential stores or isolation namespaces.
 
-The stored `serverUrl` field ensures credentials are invalidated if the server URL changes.
+The stored `serverUrl` field, together with the URL-scoped account, ensures credentials are never used for a different server URL.
 
 ## Pi provider tokens
 
@@ -334,13 +350,13 @@ When an MCP server does not publish usable protected-resource metadata, configur
 
 ### Credential Stores
 
-Persistent OAuth credentials are written to the OS credential store by default, or only to the encrypted file store when explicitly selected. Legacy plaintext files are read only for one-way migration to the default OS store and are removed after successful import. On Linux, revoked session-keyring errors can be retried once through a fresh `keyctl session` helper during explicit re-authentication.
+Persistent OAuth credentials are written to the OS credential store by default, or only to the encrypted file store when explicitly selected. Legacy plaintext files are read for one-way migration to the default OS store only when they record the exact same server URL, and are removed after a successful import (status checks may read a matching file but never migrate or delete it). On Linux, revoked session-keyring errors can be retried once through a fresh `keyctl session` helper during explicit re-authentication.
 
 Credential entries reside in process memory for the lifetime of the Pi process rather than being re-read per request, and the process-memory copy is discarded on exit.
 
 ### URL Validation
 
-Credentials are tied to a specific server URL. If the URL changes, the credentials are invalidated and re-authentication is required.
+Credentials are tied to a specific server name and exact URL. If the URL changes, the credentials stored for the previous URL are not used (they remain stored until removed manually) and re-authentication is required for the new URL.
 
 ## Troubleshooting
 
@@ -387,7 +403,7 @@ If the browser fails to open (e.g., in SSH sessions), the authorization URL will
 
 The OAuth implementation uses the following modules:
 
-- `mcp-auth.ts` - Auth storage and retrieval through the OS credential store, with one-way legacy `tokens.json` import
+- `mcp-auth.ts` - Auth storage and retrieval through the OS credential store, keyed by server name and exact URL, with one-way URL-matched legacy `tokens.json` import
 - `mcp-oauth-provider.ts` - SDK OAuthClientProvider implementation
 - `mcp-callback-server.ts` - Node.js HTTP callback server
 - `mcp-auth-flow.ts` - High-level auth flow using SDK transport

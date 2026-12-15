@@ -388,7 +388,7 @@ describe("mcp-auth-flow explicit auth", () => {
       oauth: { grantType: "client_credentials", clientId: "service-client" },
     });
     await started;
-    await removeAuth("late-service");
+    await removeAuth("late-service", serverUrl);
     release();
 
     await expect(pending).rejects.toThrow("OAuth flow is no longer active");
@@ -412,7 +412,7 @@ describe("mcp-auth-flow explicit auth", () => {
 
     const pending = startAuth("late-dynamic", serverUrl, { url: serverUrl, auth: "oauth" });
     await started;
-    await removeAuth("late-dynamic");
+    await removeAuth("late-dynamic", serverUrl);
     release();
 
     await expect(pending).rejects.toThrow("OAuth flow is no longer active");
@@ -427,7 +427,7 @@ describe("mcp-auth-flow explicit auth", () => {
 
     const pending = startAuth("pre-constructor", "https://api.example.com/mcp", { auth: "oauth" });
     expect(mocks.ensureCallbackServer).toHaveBeenCalledOnce();
-    await removeAuth("pre-constructor");
+    await removeAuth("pre-constructor", "https://api.example.com/mcp");
     release();
 
     await expect(pending).rejects.toThrow("OAuth flow is no longer active");
@@ -448,8 +448,8 @@ describe("mcp-auth-flow explicit auth", () => {
       oauth: { grantType: "client_credentials" as const, clientId: "client" },
     };
 
-    const first = removeAuth("overlap");
-    const second = removeAuth("overlap");
+    const first = removeAuth("overlap", "https://api.example.com/mcp");
+    const second = removeAuth("overlap", "https://api.example.com/mcp");
     // The queued credential lookup now precedes callback-server cleanup.
     await vi.waitFor(() => expect(mocks.stopCallbackServerIfIdle).toHaveBeenCalledTimes(2));
     await expect(startAuth("overlap", definition.url, definition)).rejects.toThrow("OAuth flow is no longer active");
@@ -462,7 +462,7 @@ describe("mcp-auth-flow explicit auth", () => {
     await expect(startAuth("overlap", definition.url, definition)).resolves.toEqual({ authorizationUrl: "" });
   });
 
-  it("detaches a pending flow before a failing credential-store read", async () => {
+  it("detaches a pending flow even when the credential store fails (the best-effort state lookup is ignored; removal reports the failure)", async () => {
     const reservedStates = new Set<string>();
     mocks.ensureCallbackServer.mockImplementation(async ({ oauthState }) => {
       reservedStates.add(oauthState);
@@ -499,9 +499,9 @@ describe("mcp-auth-flow explicit auth", () => {
       expect(reservedStates.size).toBe(1);
 
       process.env.PI_MCP_ADAPTER_TEST_AUTH_STORE = "unavailable";
-      await expect(removeAuth(serverName)).rejects.toMatchObject({
-        operation: "read",
-        message: expect.stringContaining("Failed to read OAuth credentials"),
+      await expect(removeAuth(serverName, serverUrl)).rejects.toMatchObject({
+        operation: "remove",
+        message: expect.stringContaining("Failed to remove OAuth credentials"),
       });
 
       expect(hasPendingAuth(serverName)).toBe(false);
@@ -514,7 +514,7 @@ describe("mcp-auth-flow explicit auth", () => {
         .resolves.toEqual({ authorizationUrl: "https://auth.example.com/fresh" });
       expect(hasPendingAuth(serverName)).toBe(true);
       expect(reservedStates.size).toBe(1);
-      await removeAuth(serverName);
+      await removeAuth(serverName, serverUrl);
     } finally {
       process.env.PI_MCP_ADAPTER_TEST_AUTH_STORE = "memory";
       if (previousCacheSetting === undefined) delete process.env.PI_MCP_ADAPTER_DISABLE_AUTH_CACHE;
@@ -540,7 +540,7 @@ describe("mcp-auth-flow explicit auth", () => {
       const other = new McpOAuthProvider("other-account", serverUrl, {}, { onRedirect: async () => {} },
         { baseDir: firstDir });
 
-      await removeAuth("shared-account", { runtime: firstRuntime, authStorageOptions: { baseDir: firstDir } });
+      await removeAuth("shared-account", serverUrl, { runtime: firstRuntime, authStorageOptions: { baseDir: firstDir } });
 
       await expect(first.saveTokens({ access_token: "late-first", token_type: "Bearer" }))
         .rejects.toThrow("OAuth flow is no longer active");
@@ -564,7 +564,7 @@ describe("mcp-auth-flow explicit auth", () => {
     const serverUrl = "https://api.example.com/mcp";
 
     const oldStart = startAuth("replacement", serverUrl, { auth: "oauth" });
-    await removeAuth("replacement");
+    await removeAuth("replacement", serverUrl);
     mocks.sdkAuth.mockImplementationOnce(async provider => {
       await provider.saveClientInformation({ client_id: "replacement-client" });
       await provider.redirectToAuthorization(new URL("https://auth.example.com/new"));
@@ -589,7 +589,7 @@ describe("mcp-auth-flow explicit auth", () => {
     const { updateMcpOAuthTokensForUrl } = await import("../oauth.ts");
     const serverUrl = "https://api.example.com/mcp";
 
-    const logout = removeAuth("explicit-order");
+    const logout = removeAuth("explicit-order", serverUrl);
     await updateMcpOAuthTokensForUrl("explicit-order", serverUrl, { accessToken: "before-clear" });
     releaseCleanup();
     await logout;
@@ -617,8 +617,8 @@ describe("mcp-auth-flow explicit auth", () => {
     const { getAuthForUrl, updateClientInfo, updateCodeVerifier, updateOAuthState } = await import("../mcp-auth.ts");
 
     updateClientInfo("stale-client-credentials", { clientId: "stale-client" }, "https://api.example.com/mcp");
-    updateCodeVerifier("stale-client-credentials", "stale-verifier");
-    updateOAuthState("stale-client-credentials", "stale-state");
+    updateCodeVerifier("stale-client-credentials", "stale-verifier", "https://api.example.com/mcp");
+    updateOAuthState("stale-client-credentials", "stale-state", "https://api.example.com/mcp");
 
     const status = await authenticate("stale-client-credentials", "https://api.example.com/mcp", {
       url: "https://api.example.com/mcp",
@@ -721,7 +721,7 @@ describe("mcp-auth-flow explicit auth", () => {
       reserveState: true,
       oauthState: expect.any(String),
     }));
-    expect(getOAuthState("expired")).toBeUndefined();
+    expect(getOAuthState("expired", "https://api.example.com/mcp")).toBeUndefined();
   });
 
   it("refreshes expired tokens through SDK auth before returning them", async () => {
@@ -786,7 +786,7 @@ describe("mcp-auth-flow explicit auth", () => {
 
     const pending = getValidToken("late-refresh", serverUrl);
     await started;
-    await removeAuth("late-refresh");
+    await removeAuth("late-refresh", serverUrl);
     release();
 
     await expect(pending).resolves.toBeNull();
@@ -808,7 +808,7 @@ describe("mcp-auth-flow explicit auth", () => {
     }, serverUrl);
 
     const pending = getValidToken("pre-refresh", serverUrl);
-    await removeAuth("pre-refresh");
+    await removeAuth("pre-refresh", serverUrl);
 
     await expect(pending).resolves.toBeNull();
     expect(mocks.sdkAuth).not.toHaveBeenCalled();
@@ -857,8 +857,8 @@ describe("mcp-auth-flow explicit auth", () => {
     const { getAuthForUrl, getOAuthState, updateClientInfo, updateCodeVerifier, updateOAuthState } = await import("../mcp-auth.ts");
 
     updateClientInfo("stale", { clientId: "stale-client" }, "https://api.example.com/mcp");
-    updateCodeVerifier("stale", "old-verifier");
-    updateOAuthState("stale", "old-state");
+    updateCodeVerifier("stale", "old-verifier", "https://api.example.com/mcp");
+    updateOAuthState("stale", "old-state", "https://api.example.com/mcp");
 
     const result = await startAuth("stale", "https://api.example.com/mcp", {
       url: "https://api.example.com/mcp",
@@ -869,7 +869,7 @@ describe("mcp-auth-flow explicit auth", () => {
     const stored = getAuthForUrl("stale", "https://api.example.com/mcp");
     expect(stored?.clientInfo?.clientId).toBe("fresh-client");
     expect(stored?.codeVerifier).toBeUndefined();
-    expect(getOAuthState("stale")).not.toBe("old-state");
+    expect(getOAuthState("stale", "https://api.example.com/mcp")).not.toBe("old-state");
   });
 
   it("keeps same-name pending OAuth flows isolated while sharing secure-store credentials by server name", async () => {
@@ -903,8 +903,8 @@ describe("mcp-auth-flow explicit auth", () => {
       auth: "oauth",
     }, { authStorageOptions: authStorageOptionsB, runtime: runtimeB });
 
-    expect(getOAuthState("shared", authStorageOptionsA)).toBeUndefined();
-    expect(getOAuthState("shared", authStorageOptionsB)).toBeUndefined();
+    expect(getOAuthState("shared", "https://api.example.com/mcp", authStorageOptionsA)).toBeUndefined();
+    expect(getOAuthState("shared", "https://api.example.com/mcp", authStorageOptionsB)).toBeUndefined();
 
     await completeAuthFromInput("shared", "code-b", { authStorageOptions: authStorageOptionsB, runtime: runtimeB });
 
@@ -940,7 +940,7 @@ describe("mcp-auth-flow explicit auth", () => {
     expect(hasPendingAuth("shutdown-pending", {}, runtime)).toBe(false);
     release();
     await blocker;
-    await vi.waitFor(() => expect(getOAuthState("shutdown-pending")).toBeUndefined());
+    await vi.waitFor(() => expect(getOAuthState("shutdown-pending", serverUrl)).toBeUndefined());
   });
 
   it("keeps OS and encrypted pending flows isolated in one runtime", async () => {
@@ -1033,7 +1033,7 @@ describe("mcp-auth-flow explicit auth", () => {
     expect(getAuthForUrl("tokened", "https://api.example.com/mcp")?.clientInfo?.clientId).toBe("stored-client");
   });
 
-  it("does not return tokens from the previous URL after dynamic client info is saved for a new URL", async () => {
+  it("keeps the previous URL's tokens separate when dynamic client info is saved for a new URL", async () => {
     const { getValidToken } = await import("../mcp-auth-flow.ts");
     const { getAuthForUrl, updateClientInfo, updateTokens } = await import("../mcp-auth.ts");
 
@@ -1042,7 +1042,7 @@ describe("mcp-auth-flow explicit auth", () => {
     updateClientInfo("url-change", { clientId: "new-client" }, "https://new.example.com/mcp");
 
     await expect(getValidToken("url-change", "https://new.example.com/mcp")).resolves.toBeNull();
-    expect(getAuthForUrl("url-change", "https://old.example.com/mcp")).toBeUndefined();
+    expect(getAuthForUrl("url-change", "https://old.example.com/mcp")?.tokens?.accessToken).toBe("old-access");
     expect(getAuthForUrl("url-change", "https://new.example.com/mcp")?.tokens).toBeUndefined();
   });
 
@@ -1067,8 +1067,8 @@ describe("mcp-auth-flow explicit auth", () => {
       redirectUris: ["http://localhost:19876/callback"],
     }, "https://api.example.com/mcp");
     updateTokens("stale-redirect", { accessToken: "old-access", refreshToken: "old-refresh" }, "https://api.example.com/mcp");
-    updateCodeVerifier("stale-redirect", "old-verifier");
-    updateOAuthState("stale-redirect", "old-state");
+    updateCodeVerifier("stale-redirect", "old-verifier", "https://api.example.com/mcp");
+    updateOAuthState("stale-redirect", "old-state", "https://api.example.com/mcp");
 
     const result = await startAuth("stale-redirect", "https://api.example.com/mcp", {
       url: "https://api.example.com/mcp",
@@ -1240,7 +1240,7 @@ describe("mcp-auth-flow explicit auth", () => {
       fetchFn: expect.any(Function),
     });
     expect(mocks.cancelPendingCallback).toHaveBeenCalledWith(mocks.waitForCallback.mock.calls[0][0]);
-    expect(getOAuthState("browser-fail")).toBeUndefined();
+    expect(getOAuthState("browser-fail", "https://api.example.com/mcp")).toBeUndefined();
   });
 
   it("completes from a pasted callback URL and clears the localhost waiter", async () => {
@@ -1278,7 +1278,7 @@ describe("mcp-auth-flow explicit auth", () => {
     );
     expect(mocks.cancelPendingCallback).toHaveBeenCalledWith(oauthState);
     expect(hasPendingAuth("remote-manual")).toBe(false);
-    expect(getOAuthState("remote-manual")).toBeUndefined();
+    expect(getOAuthState("remote-manual", "https://api.example.com/mcp")).toBeUndefined();
   });
 
   it("clears a pending manual flow when cancellation happens after callback registration", async () => {
@@ -1303,7 +1303,7 @@ describe("mcp-auth-flow explicit auth", () => {
     expect(mocks.waitForCallback).toHaveBeenCalledTimes(1);
     expect(mocks.cancelPendingCallback).toHaveBeenCalledWith(expect.any(String));
     expect(hasPendingAuth("cancel-manual")).toBe(false);
-    expect(getOAuthState("cancel-manual")).toBeUndefined();
+    expect(getOAuthState("cancel-manual", "https://api.example.com/mcp")).toBeUndefined();
   });
 
   it("blocks a detached SDK token write after authentication cancellation", async () => {
@@ -1499,7 +1499,7 @@ describe("mcp-auth-flow explicit auth", () => {
     await shutdownOAuth(staleRuntime);
     mocks.stopCallbackServer.mockClear();
 
-    await expect(getAuthStatus("stale", { runtime: staleRuntime })).rejects.toThrow("OAuth runtime stopped");
+    await expect(getAuthStatus("stale", "https://api.example.com/mcp", { runtime: staleRuntime })).rejects.toThrow("OAuth runtime stopped");
 
     const liveRuntime = createOAuthRuntime();
     await shutdownOAuth(liveRuntime);
@@ -1526,7 +1526,7 @@ describe("mcp-auth-flow explicit auth", () => {
       headers: { "X-Tenant": "tenant-a" },
     });
     expect(oauthState).toBeDefined();
-    expect(getOAuthState("direct-complete")).toBeUndefined();
+    expect(getOAuthState("direct-complete", "https://api.example.com/mcp")).toBeUndefined();
 
     await expect(completeAuth("direct-complete", "auth-code")).resolves.toBe("authenticated");
 
@@ -1547,7 +1547,7 @@ describe("mcp-auth-flow explicit auth", () => {
       fetchFn: expect.any(Function),
     });
     expect(mocks.cancelPendingCallback).toHaveBeenCalledWith(oauthState);
-    expect(getOAuthState("direct-complete")).toBeUndefined();
+    expect(getOAuthState("direct-complete", "https://api.example.com/mcp")).toBeUndefined();
   });
 
   it("prefers a configured scope over discovery for start and completion", async () => {

@@ -8,7 +8,7 @@ import { auth as runSdkAuth, extractWWWAuthenticateParams, LATEST_PROTOCOL_VERSI
 import open from "open";
 import { getOAuthCallbackPort, McpOAuthProvider, } from "./mcp-oauth-provider.js";
 import { ensureCallbackServer, waitForCallback, cancelPendingCallback, stopCallbackServer, stopCallbackServerIfIdle, releaseCallbackServer, } from "./mcp-callback-server.js";
-import { getAuthForUrl, getAuthForUrlAsync, getOAuthStateAsync, clearAllCredentialsAsync, getAuthEntry, clearClientInfo, clearCodeVerifier, getOAuthState, clearOAuthState, clearOAuthStateIfAsync, getAuthBaseDir, beginOAuthRevocation, captureOAuthAuthority, OAuthCredentialStoreError, } from "./mcp-auth.js";
+import { getAuthForUrl, getAuthForUrlAsync, getOAuthStateAsync, clearAllCredentialsAsync, getAuthEntryAsync, clearClientInfo, clearCodeVerifier, getOAuthState, clearOAuthState, clearOAuthStateIfAsync, getAuthBaseDir, beginOAuthRevocation, captureOAuthAuthority, OAuthCredentialStoreError, } from "./mcp-auth.js";
 import { isServerDisabled } from "./types.js";
 import { formatTerminalError, interpolateEnvVars } from "./utils.js";
 import { createOAuthFetch, oauthHeaderResolver, resolveOAuthHeaders } from "./mcp-auth-fetch.js";
@@ -369,9 +369,9 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
         const storedAuth = await getAuthForUrl(serverName, serverUrl, authStorageOptions);
         authority();
         if (storedAuth?.clientInfo && !storedAuth.tokens && !config.clientId) {
-            clearClientInfo(serverName, authStorageOptions);
-            clearCodeVerifier(serverName, authStorageOptions);
-            clearOAuthState(serverName, authStorageOptions);
+            clearClientInfo(serverName, serverUrl, authStorageOptions);
+            clearCodeVerifier(serverName, serverUrl, authStorageOptions);
+            clearOAuthState(serverName, serverUrl, authStorageOptions);
         }
         authority();
         const authProvider = new McpOAuthProvider(serverName, serverUrl, config, {
@@ -432,7 +432,7 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
             try {
                 await cleanupAndReleaseCallbackServerIfIdle(() => {
                     if (hasOAuthAuthority(authority))
-                        clearOAuthState(serverName, authStorageOptions);
+                        clearOAuthState(serverName, serverUrl, authStorageOptions);
                 });
             }
             catch (cleanupError) {
@@ -453,9 +453,9 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
         authority();
         if (storedAuth?.clientInfo && !config.clientId) {
             if (!storedAuth.tokens) {
-                clearClientInfo(serverName, authStorageOptions);
-                clearCodeVerifier(serverName, authStorageOptions);
-                clearOAuthState(serverName, authStorageOptions);
+                clearClientInfo(serverName, serverUrl, authStorageOptions);
+                clearCodeVerifier(serverName, serverUrl, authStorageOptions);
+                clearOAuthState(serverName, serverUrl, authStorageOptions);
             }
             else {
                 const redirectUris = storedAuth.clientInfo.redirectUris;
@@ -464,9 +464,9 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
                 if (!redirectUriMatches && !storedAuth.tokens.refreshToken) {
                     // A stale redirect URI only blocks the interactive leg; refresh does
                     // not send redirect_uri, so keep refresh-capable credentials intact.
-                    clearClientInfo(serverName, authStorageOptions);
-                    clearCodeVerifier(serverName, authStorageOptions);
-                    clearOAuthState(serverName, authStorageOptions);
+                    clearClientInfo(serverName, serverUrl, authStorageOptions);
+                    clearCodeVerifier(serverName, serverUrl, authStorageOptions);
+                    clearOAuthState(serverName, serverUrl, authStorageOptions);
                 }
             }
         }
@@ -483,7 +483,7 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
         if (result === "AUTHORIZED") {
             authProvider.deactivate();
             releaseCallbackServer(oauthState);
-            clearOAuthState(serverName, authStorageOptions);
+            clearOAuthState(serverName, serverUrl, authStorageOptions);
             await stopCallbackServerIfIdle();
             authority();
             return { authorizationUrl: "" };
@@ -554,14 +554,14 @@ async function clearPendingAuth(runtime, serverName, oauthState, fallbackStorage
             if (backgroundStateCleanup) {
                 // Flow-local state is already detached. Persisted-state cleanup is a conditional queued job that
                 // is deliberately not awaited: shutdown / session replacement must not wait behind a Keychain prompt.
-                void clearOAuthStateIfAsync(serverName, stateToRelease, authStorageOptions, { authority: pendingAuth.authority }).catch(() => {
+                void clearOAuthStateIfAsync(serverName, pendingAuth.serverUrl, stateToRelease, authStorageOptions, { authority: pendingAuth.authority }).catch(() => {
                     // Best effort: a revoked flow or unavailable store leaves at most a stale state that the next flow overwrites.
                 });
             }
             else {
-                const storedState = getOAuthState(serverName, authStorageOptions);
+                const storedState = getOAuthState(serverName, pendingAuth.serverUrl, authStorageOptions);
                 if (storedState === stateToRelease)
-                    clearOAuthState(serverName, authStorageOptions);
+                    clearOAuthState(serverName, pendingAuth.serverUrl, authStorageOptions);
             }
         }
     }
@@ -1020,12 +1020,14 @@ export async function getValidToken(serverName, serverUrl, options = {}) {
  * Check the authentication status for a server.
  *
  * @param serverName - The name of the MCP server
+ * @param serverUrl - The exact MCP server URL the credentials belong to
  * @returns The current auth status
  */
-export async function getAuthStatus(serverName, options = {}) {
+export async function getAuthStatus(serverName, serverUrl, options = {}) {
     getRuntime(options);
     const authStorageOptions = options.authStorageOptions ?? {};
-    const entry = getAuthEntry(serverName, authStorageOptions);
+    // Status-only: never imports or deletes legacy plaintext and never publishes to the cache.
+    const entry = await getAuthEntryAsync(serverName, serverUrl, authStorageOptions, undefined, { migrateLegacy: false });
     if (!entry?.tokens)
         return "not_authenticated";
     return entry.tokens.expiresAt && entry.tokens.expiresAt < Date.now() / 1000 ? "expired" : "authenticated";
@@ -1034,8 +1036,9 @@ export async function getAuthStatus(serverName, options = {}) {
  * Remove all OAuth credentials for a server.
  *
  * @param serverName - The name of the MCP server
+ * @param serverUrl - The exact MCP server URL the credentials belong to
  */
-export async function removeAuth(serverName, options = {}) {
+export async function removeAuth(serverName, serverUrl, options = {}) {
     const runtime = getRuntime(options);
     const signal = combineAbortSignals(runtime.signal, options.signal);
     throwIfAborted(signal);
@@ -1043,12 +1046,14 @@ export async function removeAuth(serverName, options = {}) {
     const releaseRevocation = beginOAuthRevocation(serverName);
     try {
         detachPendingAuthsForServer(serverName, new Error("Authorization cancelled by logout"));
-        const storedOAuthState = await getOAuthStateAsync(serverName, authStorageOptions);
+        // Best-effort, non-migrating lookup used only to cancel a pending callback: it never writes or
+        // deletes, and a read/parse failure must not block logout (the removal below reports its own errors).
+        const storedOAuthState = await getOAuthStateAsync(serverName, serverUrl, authStorageOptions, undefined, { migrateLegacy: false }).catch(() => undefined);
         if (storedOAuthState)
             cancelPendingCallback(storedOAuthState);
         await stopCallbackServerIfIdle();
         throwIfAborted(signal);
-        await clearAllCredentialsAsync(serverName, authStorageOptions);
+        await clearAllCredentialsAsync(serverName, serverUrl, authStorageOptions);
         console.log(`MCP Auth: Removed credentials for ${serverName}`);
     }
     finally {

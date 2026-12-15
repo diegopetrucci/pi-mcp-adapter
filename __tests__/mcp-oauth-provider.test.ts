@@ -407,7 +407,7 @@ describe("McpOAuthProvider discovery state", () => {
     const pending = provider.discoveryState();
     await started;
     const { removeAuth } = await import("../mcp-auth-flow.ts");
-    await removeAuth("configured-discovery-logout");
+    await removeAuth("configured-discovery-logout", serverUrl);
     release(new Response(JSON.stringify({
       issuer: "https://auth.example.test",
       authorization_endpoint: "https://auth.example.test/authorize",

@@ -39,7 +39,7 @@ describe("oauth-handler token compatibility", () => {
       },
     }, "https://example.com/mcp");
 
-    expect(getStoredTokens("demo")).toMatchObject({
+    expect(getStoredTokens("demo", "https://example.com/mcp")).toMatchObject({
       access_token: "abc",
       token_type: "Bearer",
       refresh_token: "refresh",
@@ -64,7 +64,7 @@ describe("oauth-handler token compatibility", () => {
     }), "utf-8");
 
     const { getStoredTokens } = await import("../oauth-handler.ts");
-    expect(getStoredTokens("legacy-demo")?.access_token).toBe("from-override");
-    expect(getStoredTokens("legacy-demo")?.refresh_token).toBe("legacy-refresh");
+    expect(getStoredTokens("legacy-demo", "https://example.com/mcp")?.access_token).toBe("from-override");
+    expect(getStoredTokens("legacy-demo", "https://example.com/mcp")?.refresh_token).toBe("legacy-refresh");
   });
 });

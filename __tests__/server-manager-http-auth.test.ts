@@ -469,7 +469,7 @@ describe("McpServerManager HTTP bearer auth", () => {
     const pending = manager.connect("deferred-logout", { url: "https://example.test/mcp" });
     await vi.waitFor(() => expect(mocks.httpTransports).toHaveLength(1));
     expect(mocks.httpTransports[0].options.authProvider).toBeUndefined();
-    await removeAuth("deferred-logout");
+    await removeAuth("deferred-logout", "https://example.test/mcp");
     release();
 
     await expect(pending).rejects.toThrow("OAuth flow is no longer active");

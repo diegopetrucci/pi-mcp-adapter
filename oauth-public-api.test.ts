@@ -144,7 +144,7 @@ describe("public OAuth token API", () => {
     }
   });
 
-  it("clears stale URL-bound state when tokens move to another URL", async () => {
+  it("keeps URL-bound state of each URL independent when tokens are saved for another URL", async () => {
     saveAuthEntry("jira", {
       tokens: { accessToken: "old-token" },
       clientInfo: { clientId: "old-client" },
@@ -155,10 +155,16 @@ describe("public OAuth token API", () => {
 
     await updateMcpOAuthTokensForUrl("jira", "https://new.example.com/mcp", { accessToken: "new-token" });
 
-    assert.strictEqual(await getMcpOAuthTokensForUrl("jira", "https://old.example.com/mcp"), undefined);
+    assert.deepStrictEqual(await getMcpOAuthTokensForUrl("jira", "https://old.example.com/mcp"), {
+      accessToken: "old-token",
+    });
     assert.deepStrictEqual(await getMcpOAuthTokensForUrl("jira", "https://new.example.com/mcp"), {
       accessToken: "new-token",
     });
+    const oldEntry = getAuthForUrl("jira", "https://old.example.com/mcp");
+    assert.strictEqual(oldEntry?.clientInfo?.clientId, "old-client");
+    assert.strictEqual(oldEntry?.codeVerifier, "old-verifier");
+    assert.strictEqual(oldEntry?.oauthState, "old-state");
     const privateEntry = getAuthForUrl("jira", "https://new.example.com/mcp");
     assert.strictEqual(privateEntry?.clientInfo, undefined);
     assert.strictEqual(privateEntry?.codeVerifier, undefined);

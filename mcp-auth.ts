@@ -6,14 +6,16 @@
  *
  * Persistent OAuth entries are stored in the operating system credential store
  * unless the externally keyed encrypted-file backend is explicitly selected.
- * The default backend imports and removes legacy plaintext entries from
- * $MCP_OAUTH_DIR or <Pi agent dir>/mcp-oauth.
+ * Entries are keyed by server name AND exact server URL (account
+ * `v2-sha256-<sha256(JSON([name, url]))>`); the legacy name-only account is never
+ * touched. The default backend imports and removes legacy plaintext entries from
+ * $MCP_OAUTH_DIR or <Pi agent dir>/mcp-oauth only when they record the same URL.
  */
 
 import { spawnSync } from 'child_process';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'crypto';
 import { createRequire } from 'module';
-import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { getAgentPath } from './agent-dir.ts';
@@ -816,15 +818,25 @@ function getServerDir(serverName: string, options?: AuthStorageOptions): string 
   if (typeof serverName !== 'string') {
     throw new Error(`Invalid MCP server name: ${JSON.stringify(serverName)}`);
   }
-  const storageKey = getAuthEntryAccount(serverName);
+  // Legacy plaintext storage stays keyed by server name only (v1 shape).
+  const storageKey = `sha256-${createHash('sha256').update(serverName, 'utf8').digest('hex')}`;
   return join(getAuthBaseDir(options), storageKey);
 }
 
-function getAuthEntryAccount(serverName: string): string {
+/**
+ * Secure-store account for one (server name, exact server URL) pair. The URL is
+ * used verbatim (no canonicalization). The v1 name-only account
+ * (`sha256-<sha256(name)>`) is deliberately never derived, read, written or
+ * deleted by this module: old adapter versions keep using it independently.
+ */
+function getAuthEntryAccount(serverName: string, serverUrl: string): string {
   if (typeof serverName !== 'string') {
     throw new Error(`Invalid MCP server name: ${JSON.stringify(serverName)}`);
   }
-  return `sha256-${createHash('sha256').update(serverName, 'utf8').digest('hex')}`;
+  if (typeof serverUrl !== 'string') {
+    throw new Error(`Invalid MCP server URL for ${serverName}`);
+  }
+  return `v2-sha256-${createHash('sha256').update(JSON.stringify([serverName, serverUrl]), 'utf8').digest('hex')}`;
 }
 
 /**
@@ -1089,16 +1101,55 @@ function readChunkedAuthEntry(store: AuthSecretStore, serverName: string, accoun
   return parseAuthEntryPayload(serverName, payload, `${authSecretStoreLabel(store)} chunks`);
 }
 
-function readLegacyAuthEntry(serverName: string, options?: AuthStorageOptions): AuthEntry | undefined {
+/**
+ * The parsed JSON of the name-keyed plaintext file (whatever URL it records), or
+ * undefined when absent. Throws on an unreadable or wholly unparseable file. The
+ * credential shape is NOT validated here: attribution (serverUrl) comes first.
+ */
+function readLegacyPlaintextJson(serverName: string, options?: AuthStorageOptions): { filePath: string; parsed: unknown } | undefined {
   const filePath = getAuthEntryFilePath(serverName, options);
   if (!existsSync(filePath)) return undefined;
   const data = readFileSync(filePath, 'utf-8');
-  return parseAuthEntryPayload(serverName, data, filePath);
+  return { filePath, parsed: parseJsonPayload(serverName, data, filePath) };
 }
 
-function removeLegacyAuthEntry(serverName: string, options?: AuthStorageOptions): void {
+function legacyRecordedUrl(parsed: unknown): string | undefined {
+  const url = toRecord(parsed)?.serverUrl;
+  return typeof url === 'string' ? url : undefined;
+}
+
+/**
+ * The plaintext entry, only when it records exactly `serverUrl`. A missing or
+ * different URL means the file belongs to another server (or is unattributable):
+ * it is never imported and its token fields are not even validated. Only a
+ * matching file must have a valid credential shape (fail closed otherwise).
+ */
+function readLegacyAuthEntry(serverName: string, serverUrl: string, options?: AuthStorageOptions): AuthEntry | undefined {
+  const legacy = readLegacyPlaintextJson(serverName, options);
+  if (!legacy || legacyRecordedUrl(legacy.parsed) !== serverUrl) return undefined;
+  const entry = toAuthEntry(legacy.parsed);
+  if (!entry) {
+    throw new Error(`Failed to parse OAuth credentials for ${serverName} from ${legacy.filePath}: invalid credential shape`);
+  }
+  return entry;
+}
+
+/**
+ * Delete the name-keyed plaintext file only when it is parseable JSON recording
+ * exactly `serverUrl` (a valid token shape is not required to clean it up);
+ * anything else is left untouched. The URL check and the unlink are separate
+ * filesystem operations, so this is not atomic across processes.
+ */
+function removeLegacyAuthEntry(serverName: string, serverUrl: string, options?: AuthStorageOptions): void {
   const filePath = getAuthEntryFilePath(serverName, options);
   if (!existsSync(filePath)) return;
+  let recordedUrl: string | undefined;
+  try {
+    recordedUrl = legacyRecordedUrl(readLegacyPlaintextJson(serverName, options)?.parsed);
+  } catch {
+    return; // unattributable file: cannot prove it belongs to this URL
+  }
+  if (recordedUrl !== serverUrl) return;
   try {
     rmSync(filePath, { force: true });
   } catch (error) {
@@ -1107,14 +1158,14 @@ function removeLegacyAuthEntry(serverName: string, options?: AuthStorageOptions)
 
   const dir = getServerDir(serverName, options);
   try {
-    rmSync(dir, { recursive: true });
+    rmdirSync(dir); // non-recursive: only succeeds when empty, so sibling files survive
   } catch {
-    // Directory may contain future non-secret metadata; the plaintext file was already removed.
+    // Directory may contain other files (or be gone); the plaintext file was already removed.
   }
 }
 
-function writeSecureAuthEntryToStore(store: AuthSecretStore, serverName: string, entry: AuthEntry): void {
-  const account = getAuthEntryAccount(serverName);
+function writeSecureAuthEntryToStore(store: AuthSecretStore, serverName: string, serverUrl: string, entry: AuthEntry): void {
+  const account = getAuthEntryAccount(serverName, serverUrl);
   const payload = JSON.stringify(entry);
   const previousManifest = readExistingChunkManifest(store, serverName, account);
   const { chunks, manifest } = planAuthPayloadWrite(store, payload);
@@ -1144,15 +1195,21 @@ function writeSecureAuthEntryToStore(store: AuthSecretStore, serverName: string,
   }
 }
 
+/**
+ * Cache key = backend (+ key generation) \0 JSON([name, url]). The JSON tail
+ * keeps (name, url) pairs unambiguous and lets name-wide eviction find every URL.
+ */
 function authEntryCacheKey(
   serverName: string,
+  serverUrl: string,
   options: AuthStorageOptions = {},
   operation: 'read' | 'write' | 'remove' = 'read',
 ): string {
-  if (options.credentialStore !== 'encrypted-file') return `os\0${serverName}`;
+  const identity = JSON.stringify([serverName, serverUrl]);
+  if (options.credentialStore !== 'encrypted-file') return `os\0${identity}`;
   try {
     const generation = createHash('sha256').update(getEncryptedFileKey()).digest('hex');
-    return `encrypted-file:${generation}\0${serverName}`;
+    return `encrypted-file:${generation}\0${identity}`;
   } catch (error) {
     throw new OAuthCredentialStoreError(
       `Failed to ${operation} OAuth credentials for ${serverName} with the encrypted OAuth credential file store`,
@@ -1163,9 +1220,9 @@ function authEntryCacheKey(
   }
 }
 
-function publishAuthEntryToCache(serverName: string, payload: string, options?: AuthStorageOptions): void {
+function publishAuthEntryToCache(serverName: string, serverUrl: string, payload: string, options?: AuthStorageOptions): void {
   if (!isAuthEntryCacheEnabled()) return;
-  const cacheKey = authEntryCacheKey(serverName, options, 'write');
+  const cacheKey = authEntryCacheKey(serverName, serverUrl, options, 'write');
   // Cache the same normalized shape a fresh persistent-store read returns.
   const normalized = toAuthEntry(JSON.parse(payload) as unknown);
   if (!normalized) {
@@ -1175,28 +1232,30 @@ function publishAuthEntryToCache(serverName: string, payload: string, options?: 
   authEntryCache.set(cacheKey, cloneAuthEntry(normalized));
 }
 
-function writeSecureAuthEntry(serverName: string, entry: AuthEntry, options?: AuthStorageOptions): void {
+function writeSecureAuthEntry(serverName: string, serverUrl: string, entry: AuthEntry, options?: AuthStorageOptions): void {
   try {
-    writeSecureAuthEntryToStore(getAuthSecretStore(options), serverName, entry);
+    writeSecureAuthEntryToStore(getAuthSecretStore(options), serverName, serverUrl, entry);
   } catch (error) {
     if (options?.credentialStore === 'encrypted-file' || !shouldAttemptLinuxKeyringRecovery(error)) throw error;
-    writeSecureAuthEntryToStore(linuxKeyringRecoveryAuthSecretStore, serverName, entry);
+    writeSecureAuthEntryToStore(linuxKeyringRecoveryAuthSecretStore, serverName, serverUrl, entry);
   }
   bumpMutationGeneration(serverName);
-  publishAuthEntryToCache(serverName, JSON.stringify(entry), options);
+  publishAuthEntryToCache(serverName, serverUrl, JSON.stringify(entry), options);
 }
 
 /**
- * Read from the selected store. The OS backend imports and deletes a legacy
- * plaintext entry when present.
+ * Read from the selected store. The OS backend imports a legacy plaintext entry
+ * (only one recording exactly `serverUrl`) and deletes it after the import.
+ * migrateLegacy:false is status-only: it never writes or deletes anything.
  */
 function readAuthEntryFromStore(
   store: AuthSecretStore,
   serverName: string,
+  serverUrl: string,
   options?: AuthStorageOptions,
   behavior: { migrateLegacy?: boolean } = {},
 ): AuthEntry | undefined {
-  const account = getAuthEntryAccount(serverName);
+  const account = getAuthEntryAccount(serverName, serverUrl);
   let payload: string | undefined;
   try {
     payload = store.read(account);
@@ -1216,41 +1275,44 @@ function readAuthEntryFromStore(
     const entry = manifest
       ? readChunkedAuthEntry(store, serverName, account, manifest)
       : parseAuthEntryPayload(serverName, payload, authSecretStoreLabel(store));
-    if (store.kind !== 'encrypted-file') removeLegacyAuthEntry(serverName, options);
-    if (manifest && behavior.migrateLegacy !== false && !shouldChunkAuthPayload(store, JSON.stringify(entry))) {
-      writeSecureAuthEntryToStore(store, serverName, entry);
+    if (behavior.migrateLegacy !== false) {
+      if (store.kind !== 'encrypted-file') removeLegacyAuthEntry(serverName, serverUrl, options);
+      if (manifest && !shouldChunkAuthPayload(store, JSON.stringify(entry))) {
+        writeSecureAuthEntryToStore(store, serverName, serverUrl, entry);
+      }
     }
     return entry;
   }
 
   if (store.kind === 'encrypted-file') return undefined;
-  const legacyEntry = readLegacyAuthEntry(serverName, options);
+  const legacyEntry = readLegacyAuthEntry(serverName, serverUrl, options);
   if (!legacyEntry) return undefined;
   if (behavior.migrateLegacy === false) return legacyEntry;
-  writeSecureAuthEntryToStore(store, serverName, legacyEntry);
-  removeLegacyAuthEntry(serverName, options);
+  writeSecureAuthEntryToStore(store, serverName, serverUrl, legacyEntry);
+  removeLegacyAuthEntry(serverName, serverUrl, options);
   return legacyEntry;
 }
 
 function readAuthEntry(
   serverName: string,
+  serverUrl: string,
   options?: AuthStorageOptions,
   behavior: { migrateLegacy?: boolean } = {},
 ): AuthEntry | undefined {
   // Status-only reads deliberately bypass the cache because they do not
   // migrate legacy entries.
   const cacheable = behavior.migrateLegacy !== false && isAuthEntryCacheEnabled();
-  const cacheKey = authEntryCacheKey(serverName, options);
+  const cacheKey = authEntryCacheKey(serverName, serverUrl, options);
   if (cacheable && authEntryCache.has(cacheKey)) {
     return cloneAuthEntry(authEntryCache.get(cacheKey));
   }
 
   let entry: AuthEntry | undefined;
   try {
-    entry = readAuthEntryFromStore(getAuthSecretStore(options), serverName, options, behavior);
+    entry = readAuthEntryFromStore(getAuthSecretStore(options), serverName, serverUrl, options, behavior);
   } catch (error) {
     if (options?.credentialStore === 'encrypted-file' || !shouldAttemptLinuxKeyringRecovery(error)) throw error;
-    entry = readAuthEntryFromStore(linuxKeyringRecoveryAuthSecretStore, serverName, options, behavior);
+    entry = readAuthEntryFromStore(linuxKeyringRecoveryAuthSecretStore, serverName, serverUrl, options, behavior);
   }
 
   if (cacheable) authEntryCache.set(cacheKey, cloneAuthEntry(entry));
@@ -1258,10 +1320,10 @@ function readAuthEntry(
 }
 
 /**
- * Get auth entry for a server.
+ * Get the auth entry stored for this (server name, exact server URL) pair.
  */
-export function getAuthEntry(serverName: string, options?: AuthStorageOptions): AuthEntry | undefined {
-  return readAuthEntry(serverName, options);
+export function getAuthEntry(serverName: string, serverUrl: string, options?: AuthStorageOptions): AuthEntry | undefined {
+  return readAuthEntry(serverName, serverUrl, options);
 }
 
 /**
@@ -1269,7 +1331,7 @@ export function getAuthEntry(serverName: string, options?: AuthStorageOptions): 
  * Returns undefined if URL has changed (credentials are invalid).
  */
 export function getAuthForUrl(serverName: string, serverUrl: string, options?: AuthStorageOptions): AuthEntry | undefined {
-  const entry = getAuthEntry(serverName, options);
+  const entry = getAuthEntry(serverName, serverUrl, options);
   if (!entry) return undefined;
 
   // If no serverUrl is stored, this is from an old version - consider it invalid
@@ -1292,7 +1354,7 @@ export function inspectAuthForUrl(
   options?: AuthStorageOptions,
 ): OAuthCredentialStatus {
   try {
-    const entry = readAuthEntry(serverName, options, { migrateLegacy: false });
+    const entry = readAuthEntry(serverName, serverUrl, options, { migrateLegacy: false });
     if (!entry?.serverUrl || entry.serverUrl !== serverUrl) return { status: 'absent' };
     return { status: 'present', entry };
   } catch (error) {
@@ -1304,20 +1366,25 @@ export function inspectAuthForUrl(
 /**
  * Save auth entry for a server.
  */
-export function saveAuthEntry(serverName: string, entry: AuthEntry, serverUrl?: string, options?: AuthStorageOptions): void {
+export function saveAuthEntry(serverName: string, entry: AuthEntry, serverUrl: string, options?: AuthStorageOptions): void {
   // Always update serverUrl if provided
   if (serverUrl) {
     entry.serverUrl = serverUrl;
   }
-  writeSecureAuthEntry(serverName, entry, options);
-  if (options?.credentialStore !== 'encrypted-file') removeLegacyAuthEntry(serverName, options);
+  persistAuthEntry(serverName, serverUrl, entry, options);
+}
+
+/** (name, url)-keyed write that leaves entry.serverUrl untouched (used by field-clearing helpers). */
+function persistAuthEntry(serverName: string, serverUrl: string, entry: AuthEntry, options?: AuthStorageOptions): void {
+  writeSecureAuthEntry(serverName, serverUrl, entry, options);
+  if (options?.credentialStore !== 'encrypted-file') removeLegacyAuthEntry(serverName, serverUrl, options);
 }
 
 /**
  * Remove auth entry for a server.
  */
-function removeAuthEntryFromStore(store: AuthSecretStore, serverName: string): void {
-  const account = getAuthEntryAccount(serverName);
+function removeAuthEntryFromStore(store: AuthSecretStore, serverName: string, serverUrl: string): void {
+  const account = getAuthEntryAccount(serverName, serverUrl);
   try {
     if (store.kind === 'encrypted-file') {
       store.remove(account);
@@ -1337,26 +1404,37 @@ function removeAuthEntryFromStore(store: AuthSecretStore, serverName: string): v
   }
 }
 
-export function removeAuthEntry(serverName: string, options?: AuthStorageOptions): void {
+export function removeAuthEntry(serverName: string, serverUrl: string, options?: AuthStorageOptions): void {
   try {
-    removeAuthEntryFromStore(getAuthSecretStore(options), serverName);
+    removeAuthEntryFromStore(getAuthSecretStore(options), serverName, serverUrl);
   } catch (error) {
     if (options?.credentialStore === 'encrypted-file' || !shouldAttemptLinuxKeyringRecovery(error)) throw error;
-    removeAuthEntryFromStore(linuxKeyringRecoveryAuthSecretStore, serverName);
+    removeAuthEntryFromStore(linuxKeyringRecoveryAuthSecretStore, serverName, serverUrl);
   }
   bumpMutationGeneration(serverName);
   evictAuthEntryCache(serverName, options);
-  if (options?.credentialStore !== 'encrypted-file') removeLegacyAuthEntry(serverName, options);
+  if (options?.credentialStore !== 'encrypted-file') removeLegacyAuthEntry(serverName, serverUrl, options);
 }
 
+/**
+ * Name-wide eviction: drops every URL cached for the server (including cached
+ * absence) in the selected backend; the encrypted-file backend covers every key
+ * generation. Deliberately broader than the one (name, url) a caller touched, so
+ * ambiguous settlements can never leave a stale sibling URL behind.
+ */
 function evictAuthEntryCache(serverName: string, options: AuthStorageOptions = {}): void {
-  if (options.credentialStore !== 'encrypted-file') {
-    authEntryCache.delete(authEntryCacheKey(serverName, options, 'remove'));
-    return;
-  }
-  for (const key of authEntryCache.keys()) {
+  const encrypted = options.credentialStore === 'encrypted-file';
+  for (const key of [...authEntryCache.keys()]) {
     const separator = key.indexOf('\0');
-    if (key.startsWith('encrypted-file:') && separator !== -1 && key.slice(separator + 1) === serverName) authEntryCache.delete(key);
+    if (separator === -1) continue;
+    const backend = key.slice(0, separator);
+    if (encrypted ? !backend.startsWith('encrypted-file:') : backend !== 'os') continue;
+    try {
+      const identity = JSON.parse(key.slice(separator + 1)) as unknown;
+      if (Array.isArray(identity) && identity[0] === serverName) authEntryCache.delete(key);
+    } catch {
+      // Not a key this module wrote.
+    }
   }
 }
 
@@ -1375,10 +1453,10 @@ export function invalidateAuthEntryCache(serverName: string): void {
 export function updateTokens(
   serverName: string,
   tokens: StoredTokens,
-  serverUrl?: string,
+  serverUrl: string,
   options?: AuthStorageOptions
 ): void {
-  const entry = applyTokensUpdate(getAuthEntry(serverName, options) ?? {}, tokens, serverUrl);
+  const entry = applyTokensUpdate(getAuthEntry(serverName, serverUrl, options) ?? {}, tokens, serverUrl);
   saveAuthEntry(serverName, entry, serverUrl, options);
 }
 
@@ -1388,18 +1466,18 @@ export function updateTokens(
 export function updateClientInfo(
   serverName: string,
   clientInfo: StoredClientInfo,
-  serverUrl?: string,
+  serverUrl: string,
   options?: AuthStorageOptions
 ): void {
-  const entry = applyClientInfoUpdate(getAuthEntry(serverName, options) ?? {}, clientInfo, serverUrl);
+  const entry = applyClientInfoUpdate(getAuthEntry(serverName, serverUrl, options) ?? {}, clientInfo, serverUrl);
   saveAuthEntry(serverName, entry, serverUrl, options);
 }
 
 /**
  * Update code verifier for a server.
  */
-export function updateCodeVerifier(serverName: string, codeVerifier: string, serverUrl?: string, options?: AuthStorageOptions): void {
-  const entry = getAuthEntry(serverName, options) ?? {};
+export function updateCodeVerifier(serverName: string, codeVerifier: string, serverUrl: string, options?: AuthStorageOptions): void {
+  const entry = getAuthEntry(serverName, serverUrl, options) ?? {};
   if (serverUrl && entry.serverUrl !== serverUrl) {
     delete entry.tokens;
     delete entry.clientInfo;
@@ -1412,19 +1490,19 @@ export function updateCodeVerifier(serverName: string, codeVerifier: string, ser
 /**
  * Clear code verifier for a server.
  */
-export function clearCodeVerifier(serverName: string, options?: AuthStorageOptions): void {
-  const entry = getAuthEntry(serverName, options);
+export function clearCodeVerifier(serverName: string, serverUrl: string, options?: AuthStorageOptions): void {
+  const entry = getAuthEntry(serverName, serverUrl, options);
   if (entry) {
     delete entry.codeVerifier;
-    saveAuthEntry(serverName, entry, undefined, options);
+    persistAuthEntry(serverName, serverUrl, entry, options);
   }
 }
 
 /**
  * Update OAuth state for a server.
  */
-export function updateOAuthState(serverName: string, state: string, serverUrl?: string, options?: AuthStorageOptions): void {
-  const entry = getAuthEntry(serverName, options) ?? {};
+export function updateOAuthState(serverName: string, state: string, serverUrl: string, options?: AuthStorageOptions): void {
+  const entry = getAuthEntry(serverName, serverUrl, options) ?? {};
   if (serverUrl && entry.serverUrl !== serverUrl) {
     delete entry.tokens;
     delete entry.clientInfo;
@@ -1437,19 +1515,19 @@ export function updateOAuthState(serverName: string, state: string, serverUrl?: 
 /**
  * Get OAuth state for a server.
  */
-export function getOAuthState(serverName: string, options?: AuthStorageOptions): string | undefined {
-  const entry = getAuthEntry(serverName, options);
+export function getOAuthState(serverName: string, serverUrl: string, options?: AuthStorageOptions): string | undefined {
+  const entry = getAuthEntry(serverName, serverUrl, options);
   return entry?.oauthState;
 }
 
 /**
  * Clear OAuth state for a server.
  */
-export function clearOAuthState(serverName: string, options?: AuthStorageOptions): void {
-  const entry = getAuthEntry(serverName, options);
+export function clearOAuthState(serverName: string, serverUrl: string, options?: AuthStorageOptions): void {
+  const entry = getAuthEntry(serverName, serverUrl, options);
   if (entry) {
     delete entry.oauthState;
-    saveAuthEntry(serverName, entry, undefined, options);
+    persistAuthEntry(serverName, serverUrl, entry, options);
   }
 }
 
@@ -1457,8 +1535,8 @@ export function clearOAuthState(serverName: string, options?: AuthStorageOptions
  * Check if stored tokens are expired.
  * Returns null if no tokens exist, false if no expiry or not expired, true if expired.
  */
-export function isTokenExpired(serverName: string, options?: AuthStorageOptions): boolean | null {
-  const entry = getAuthEntry(serverName, options);
+export function isTokenExpired(serverName: string, serverUrl: string, options?: AuthStorageOptions): boolean | null {
+  const entry = getAuthEntry(serverName, serverUrl, options);
   if (!entry?.tokens) return null;
   if (!entry.tokens.expiresAt) return false;
   return entry.tokens.expiresAt < Date.now() / 1000;
@@ -1467,37 +1545,37 @@ export function isTokenExpired(serverName: string, options?: AuthStorageOptions)
 /**
  * Check if a server has stored tokens.
  */
-export function hasStoredTokens(serverName: string, options?: AuthStorageOptions): boolean {
-  const entry = getAuthEntry(serverName, options);
+export function hasStoredTokens(serverName: string, serverUrl: string, options?: AuthStorageOptions): boolean {
+  const entry = getAuthEntry(serverName, serverUrl, options);
   return !!entry?.tokens;
 }
 
 /**
  * Clear all credentials for a server.
  */
-export function clearAllCredentials(serverName: string, options?: AuthStorageOptions): void {
-  removeAuthEntry(serverName, options);
+export function clearAllCredentials(serverName: string, serverUrl: string, options?: AuthStorageOptions): void {
+  removeAuthEntry(serverName, serverUrl, options);
 }
 
 /**
  * Clear only client info for a server.
  */
-export function clearClientInfo(serverName: string, options?: AuthStorageOptions): void {
-  const entry = getAuthEntry(serverName, options);
+export function clearClientInfo(serverName: string, serverUrl: string, options?: AuthStorageOptions): void {
+  const entry = getAuthEntry(serverName, serverUrl, options);
   if (entry) {
     delete entry.clientInfo;
-    saveAuthEntry(serverName, entry, undefined, options);
+    persistAuthEntry(serverName, serverUrl, entry, options);
   }
 }
 
 /**
  * Clear only tokens for a server.
  */
-export function clearTokens(serverName: string, options?: AuthStorageOptions): void {
-  const entry = getAuthEntry(serverName, options);
+export function clearTokens(serverName: string, serverUrl: string, options?: AuthStorageOptions): void {
+  const entry = getAuthEntry(serverName, serverUrl, options);
   if (entry) {
     delete entry.tokens;
-    saveAuthEntry(serverName, entry, undefined, options);
+    persistAuthEntry(serverName, serverUrl, entry, options);
   }
 }
 
@@ -1653,9 +1731,8 @@ async function readChunkedAuthEntryAsync(store: RawAsyncAuthStore, serverName: s
  * digest is unchanged. If the root write itself fails (outcome unknown) the new
  * chunks are left as orphans rather than risking a live manifest with missing chunks.
  */
-async function writeSecureAuthEntryToStoreAsync(store: RawAsyncAuthStore, serverName: string, entry: AuthEntry, beforeFirstWrite?: () => void): Promise<void> {
-  const account = getAuthEntryAccount(serverName);
-  const payload = JSON.stringify(entry);
+async function writeSecureAuthEntryToStoreAsync(store: RawAsyncAuthStore, serverName: string, serverUrl: string, payload: string, beforeFirstWrite?: () => void): Promise<void> {
+  const account = getAuthEntryAccount(serverName, serverUrl);
   const previousManifest = await readExistingChunkManifestAsync(store, serverName, account);
   const { chunks, manifest } = planAuthPayloadWrite(store, payload);
   // After the last preparatory await: generation/authority may have changed meanwhile.
@@ -1687,9 +1764,9 @@ async function writeSecureAuthEntryToStoreAsync(store: RawAsyncAuthStore, server
 }
 
 /** Async port of readAuthEntryFromStore. statusOnly: no legacy deletion, no migration. */
-async function loadAuthEntryAsync(ctx: CredentialJobContext, serverName: string, options: AuthStorageOptions | undefined, statusOnly: boolean): Promise<AuthEntry | undefined> {
+async function loadAuthEntryAsync(ctx: CredentialJobContext, serverName: string, serverUrl: string, options: AuthStorageOptions | undefined, statusOnly: boolean, v2Only = false): Promise<AuthEntry | undefined> {
   const { store } = ctx;
-  const account = getAuthEntryAccount(serverName);
+  const account = getAuthEntryAccount(serverName, serverUrl);
   let payload: string | undefined;
   try {
     payload = await store.read(account);
@@ -1711,29 +1788,29 @@ async function loadAuthEntryAsync(ctx: CredentialJobContext, serverName: string,
       : parseAuthEntryPayload(serverName, payload, authSecretStoreLabel(store));
     if (statusOnly) return entry;
     ctx.assertFresh();
-    if (store.kind !== 'encrypted-file') removeLegacyAuthEntry(serverName, options);
+    if (store.kind !== 'encrypted-file') removeLegacyAuthEntry(serverName, serverUrl, options);
     if (manifest && !shouldChunkAuthPayload(store, JSON.stringify(entry))) {
-      await guardedStoreWriteAsync(ctx, serverName, entry, options);
+      await guardedStoreWriteAsync(ctx, serverName, serverUrl, JSON.stringify(entry), options);
     }
     return entry;
   }
 
-  if (store.kind === 'encrypted-file') return undefined;
-  const legacyEntry = readLegacyAuthEntry(serverName, options);
+  if (store.kind === 'encrypted-file' || v2Only) return undefined;
+  const legacyEntry = readLegacyAuthEntry(serverName, serverUrl, options);
   if (!legacyEntry) return undefined;
   if (statusOnly) return legacyEntry;
   ctx.assertFresh();
-  await guardedStoreWriteAsync(ctx, serverName, legacyEntry, options);
-  removeLegacyAuthEntry(serverName, options);
+  await guardedStoreWriteAsync(ctx, serverName, serverUrl, JSON.stringify(legacyEntry), options);
+  removeLegacyAuthEntry(serverName, serverUrl, options);
   return legacyEntry;
 }
 
-async function readAuthEntryInJob(ctx: CredentialJobContext, serverName: string, options: AuthStorageOptions | undefined, statusOnly: boolean): Promise<AuthEntry | undefined> {
+async function readAuthEntryInJob(ctx: CredentialJobContext, serverName: string, serverUrl: string, options: AuthStorageOptions | undefined, statusOnly: boolean, v2Only = false): Promise<AuthEntry | undefined> {
   const cacheable = !statusOnly && isAuthEntryCacheEnabled();
-  const cacheKey = authEntryCacheKey(serverName, options);
+  const cacheKey = authEntryCacheKey(serverName, serverUrl, options);
   // Inside the lane the cache already reflects every mutation ordered before us.
   if (cacheable && authEntryCache.has(cacheKey)) return cloneAuthEntry(authEntryCache.get(cacheKey));
-  const entry = await loadAuthEntryAsync(ctx, serverName, options, statusOnly);
+  const entry = await loadAuthEntryAsync(ctx, serverName, serverUrl, options, statusOnly, v2Only);
   // Revoked/aborted: publish neither stale presence nor stale absence.
   ctx.check();
   if (cacheable && getMutationGeneration(serverName) === ctx.generation) authEntryCache.set(cacheKey, cloneAuthEntry(entry));
@@ -1745,11 +1822,11 @@ async function readAuthEntryInJob(ctx: CredentialJobContext, serverName: string,
  * starts: cache untouched. Failed after starting, or settled across a generation
  * change: the cache is evicted (outcome unknown / stale).
  */
-async function guardedStoreWriteAsync(ctx: CredentialJobContext, serverName: string, entry: AuthEntry, options: AuthStorageOptions | undefined): Promise<void> {
+async function guardedStoreWriteAsync(ctx: CredentialJobContext, serverName: string, serverUrl: string, payload: string, options: AuthStorageOptions | undefined): Promise<void> {
   ctx.assertFresh(); // authority/generation before the first side effect
   let started = false;
   try {
-    await writeSecureAuthEntryToStoreAsync(ctx.store, serverName, entry, () => { ctx.assertFresh(); started = true; });
+    await writeSecureAuthEntryToStoreAsync(ctx.store, serverName, serverUrl, payload, () => { ctx.assertFresh(); started = true; });
   } catch (error) {
     if (!started) throw error; // stale/revoked before any write: nothing changed, keep the cache
     safeEvictAuthEntryCache(serverName, options); // outcome unknown: never keep a stale cache
@@ -1758,31 +1835,36 @@ async function guardedStoreWriteAsync(ctx: CredentialJobContext, serverName: str
   if (getMutationGeneration(serverName) !== ctx.generation) safeEvictAuthEntryCache(serverName, options);
 }
 
-async function commitAuthEntryInJob(ctx: CredentialJobContext, serverName: string, entry: AuthEntry, options: AuthStorageOptions | undefined): Promise<void> {
-  await guardedStoreWriteAsync(ctx, serverName, entry, options);
-  if (getMutationGeneration(serverName) === ctx.generation) publishAuthEntryToCache(serverName, JSON.stringify(entry), options);
+async function commitAuthEntryInJob(ctx: CredentialJobContext, serverName: string, serverUrl: string, entry: AuthEntry, options: AuthStorageOptions | undefined): Promise<void> {
+  // Serialize once: the cache is published with exactly the payload written to storage.
+  const payload = JSON.stringify(entry);
+  await guardedStoreWriteAsync(ctx, serverName, serverUrl, payload, options);
+  if (getMutationGeneration(serverName) === ctx.generation) publishAuthEntryToCache(serverName, serverUrl, payload, options);
   else safeEvictAuthEntryCache(serverName, options);
-  if (options?.credentialStore !== 'encrypted-file') removeLegacyAuthEntry(serverName, options);
+  if (options?.credentialStore !== 'encrypted-file') removeLegacyAuthEntry(serverName, serverUrl, options);
 }
 
 /**
  * Conditional read-modify-write. `updater` runs inside the job on the freshest
  * entry (cache-aware, may migrate legacy) and returns the entry to persist
  * (omit `next` to skip the write) plus the value handed back to the caller.
+ * freshRead: true = fresh status-only read (never migrates, may see a matching
+ * plaintext entry); 'v2-only' = fresh read of the v2 record only.
  */
 function updateAuthEntryAsync<T>(
   serverName: string,
+  serverUrl: string,
   options: AuthStorageOptions | undefined,
   guard: AsyncAuthGuard | undefined,
   updater: (current: AuthEntry | undefined) => { next?: AuthEntry; result: T },
   needsCurrent = true,
-  freshRead = false,
+  freshRead: boolean | 'v2-only' = false,
 ): Promise<T> {
   return runCredentialJob(serverName, options, guard ?? {}, 'mutate', async (ctx) => {
-    const current = needsCurrent ? await readAuthEntryInJob(ctx, serverName, options, freshRead) : undefined;
+    const current = needsCurrent ? await readAuthEntryInJob(ctx, serverName, serverUrl, options, freshRead !== false, freshRead === 'v2-only') : undefined;
     if (needsCurrent) ctx.assertFresh(); // the read must still be current before it feeds a mutation
     const { next, result } = updater(current);
-    if (next) await commitAuthEntryInJob(ctx, serverName, next, options);
+    if (next) await commitAuthEntryInJob(ctx, serverName, serverUrl, next, options);
     ctx.check(); // a revoked/aborted caller must not use the result
     return result;
   });
@@ -1796,6 +1878,7 @@ function updateAuthEntryAsync<T>(
  */
 export async function getAuthEntryAsync(
   serverName: string,
+  serverUrl: string,
   options?: AuthStorageOptions,
   guard: AsyncAuthGuard = {},
   behavior: { migrateLegacy?: boolean } = {},
@@ -1804,10 +1887,10 @@ export async function getAuthEntryAsync(
   guard.authority?.();
   const statusOnly = behavior.migrateLegacy === false;
   if (!statusOnly && isAuthEntryCacheEnabled() && !hasPendingKeyringJobs(serverName, { mutationsOnly: true })) {
-    const cacheKey = authEntryCacheKey(serverName, options);
+    const cacheKey = authEntryCacheKey(serverName, serverUrl, options);
     if (authEntryCache.has(cacheKey)) return cloneAuthEntry(authEntryCache.get(cacheKey));
   }
-  return runCredentialJob(serverName, options, guard, 'read', ctx => readAuthEntryInJob(ctx, serverName, options, statusOnly));
+  return runCredentialJob(serverName, options, guard, 'read', ctx => readAuthEntryInJob(ctx, serverName, serverUrl, options, statusOnly));
 }
 
 /** Async twin of getAuthForUrl (URL-checked read). */
@@ -1817,7 +1900,7 @@ export async function getAuthForUrlAsync(
   options?: AuthStorageOptions,
   guard?: AsyncAuthGuard,
 ): Promise<AuthEntry | undefined> {
-  const entry = await getAuthEntryAsync(serverName, options, guard);
+  const entry = await getAuthEntryAsync(serverName, serverUrl, options, guard);
   if (!entry?.serverUrl || entry.serverUrl !== serverUrl) return undefined;
   return entry;
 }
@@ -1830,7 +1913,7 @@ export async function inspectAuthForUrlAsync(
   guard?: AsyncAuthGuard,
 ): Promise<OAuthCredentialStatus> {
   try {
-    const entry = await getAuthEntryAsync(serverName, options, guard, { migrateLegacy: false });
+    const entry = await getAuthEntryAsync(serverName, serverUrl, options, guard, { migrateLegacy: false });
     if (!entry?.serverUrl || entry.serverUrl !== serverUrl) return { status: 'absent' };
     return { status: 'present', entry };
   } catch (error) {
@@ -1840,20 +1923,22 @@ export async function inspectAuthForUrlAsync(
 }
 
 /** Async getOAuthState. */
-export async function getOAuthStateAsync(serverName: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<string | undefined> {
-  return (await getAuthEntryAsync(serverName, options, guard))?.oauthState;
+export async function getOAuthStateAsync(serverName: string, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard, behavior: { migrateLegacy?: boolean } = {}): Promise<string | undefined> {
+  return (await getAuthEntryAsync(serverName, serverUrl, options, guard, behavior))?.oauthState;
 }
 
 /** Async twin of saveAuthEntry: replaces the whole entry as one job (no read). */
 export function saveAuthEntryAsync(
   serverName: string,
   entry: AuthEntry,
-  serverUrl?: string,
+  serverUrl: string,
   options?: AuthStorageOptions,
   guard?: AsyncAuthGuard,
 ): Promise<void> {
-  if (serverUrl) entry.serverUrl = serverUrl;
-  return updateAuthEntryAsync<void>(serverName, options, guard, () => ({ next: entry, result: undefined }), false);
+  // Snapshot at enqueue: a caller reusing one object across saves must not alter what a queued job writes.
+  const snapshot = structuredClone(entry);
+  if (serverUrl) snapshot.serverUrl = serverUrl;
+  return updateAuthEntryAsync<void>(serverName, serverUrl, options, guard, () => ({ next: snapshot, result: undefined }), false);
 }
 
 /**
@@ -1868,35 +1953,36 @@ export function saveAuthEntryIfAbsentAsync(
   options?: AuthStorageOptions,
   guard?: AsyncAuthGuard,
 ): Promise<boolean> {
-  return updateAuthEntryAsync<boolean>(serverName, options, guard, (current) => {
+  const snapshot = structuredClone(entry); // snapshot at enqueue, see saveAuthEntryAsync
+  return updateAuthEntryAsync<boolean>(serverName, serverUrl, options, guard, (current) => {
     if (current?.serverUrl === serverUrl) return { result: false };
-    return { next: { ...entry, serverUrl }, result: true };
+    return { next: { ...snapshot, serverUrl }, result: true };
   }, true, true); // fresh, non-migrating, non-publishing read: another process may have signed in since any cached absence
 }
 
 /** Async twin of updateTokens (read-modify-write inside one job). */
-export function updateTokensAsync(serverName: string, tokens: StoredTokens, serverUrl?: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void> {
-  return updateAuthEntryAsync<void>(serverName, options, guard, current => ({ next: applyTokensUpdate(current ?? {}, tokens, serverUrl), result: undefined }));
+export function updateTokensAsync(serverName: string, tokens: StoredTokens, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void> {
+  return updateAuthEntryAsync<void>(serverName, serverUrl, options, guard, current => ({ next: applyTokensUpdate(current ?? {}, tokens, serverUrl), result: undefined }));
 }
 
 /** Async twin of updateClientInfo (read-modify-write inside one job). */
-export function updateClientInfoAsync(serverName: string, clientInfo: StoredClientInfo, serverUrl?: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void> {
-  return updateAuthEntryAsync<void>(serverName, options, guard, current => ({ next: applyClientInfoUpdate(current ?? {}, clientInfo, serverUrl), result: undefined }));
+export function updateClientInfoAsync(serverName: string, clientInfo: StoredClientInfo, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void> {
+  return updateAuthEntryAsync<void>(serverName, serverUrl, options, guard, current => ({ next: applyClientInfoUpdate(current ?? {}, clientInfo, serverUrl), result: undefined }));
 }
 
 /** Conditional clear of the persisted OAuth state: only when it still equals `expected`, decided inside the job. */
-export function clearOAuthStateIfAsync(serverName: string, expected: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void> {
-  return updateAuthEntryAsync<void>(serverName, options, guard, (current) => {
+export function clearOAuthStateIfAsync(serverName: string, serverUrl: string, expected: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void> {
+  return updateAuthEntryAsync<void>(serverName, serverUrl, options, guard, (current) => {
     if (current?.oauthState !== expected) return { result: undefined };
     const next = { ...current };
     delete next.oauthState;
     return { next, result: undefined };
-  }, true, true); // fresh, non-migrating, non-publishing read: an external update while queued must not be judged on a stale cache
+  }, true, 'v2-only'); // fresh, non-migrating, non-publishing read of the v2 record only: never promotes a plaintext-only entry
 }
 
 /** Async twin of clearCodeVerifier. */
-export function clearCodeVerifierAsync(serverName: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void> {
-  return updateAuthEntryAsync<void>(serverName, options, guard, (current) => {
+export function clearCodeVerifierAsync(serverName: string, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void> {
+  return updateAuthEntryAsync<void>(serverName, serverUrl, options, guard, (current) => {
     if (current?.codeVerifier === undefined) return { result: undefined };
     delete current.codeVerifier;
     return { next: current, result: undefined };
@@ -1918,7 +2004,7 @@ export function backfillTokenIssuerAsync(
   options?: AuthStorageOptions,
   guard?: AsyncAuthGuard,
 ): Promise<AuthEntry | undefined> {
-  return updateAuthEntryAsync<AuthEntry | undefined>(serverName, options, guard, (current) => {
+  return updateAuthEntryAsync<AuthEntry | undefined>(serverName, serverUrl, options, guard, (current) => {
     if (!current?.serverUrl || current.serverUrl !== serverUrl) return { result: undefined };
     const tokens = current.tokens;
     if (tokens && tokens.accessToken === observedAccessToken && tokens.issuer === undefined && canBind(current)) {
@@ -1939,7 +2025,7 @@ export function backfillClientIssuerAsync(
   options?: AuthStorageOptions,
   guard?: AsyncAuthGuard,
 ): Promise<AuthEntry | undefined> {
-  return updateAuthEntryAsync<AuthEntry | undefined>(serverName, options, guard, (current) => {
+  return updateAuthEntryAsync<AuthEntry | undefined>(serverName, serverUrl, options, guard, (current) => {
     if (!current?.serverUrl || current.serverUrl !== serverUrl) return { result: undefined };
     const clientInfo = current.clientInfo;
     if (clientInfo && clientInfo.clientId === observedClientId && clientInfo.issuer === undefined && canBind(current)) {
@@ -1967,7 +2053,7 @@ export function ensureConfiguredClientAsync(
   options?: AuthStorageOptions,
   guard?: AsyncAuthGuard,
 ): Promise<AuthEntry | undefined> {
-  return updateAuthEntryAsync<AuthEntry | undefined>(serverName, options, guard, (current) => {
+  return updateAuthEntryAsync<AuthEntry | undefined>(serverName, serverUrl, options, guard, (current) => {
     // Any change to the observed entry (tokens included) skips the URL-resetting stub write.
     // A same-URL current entry is still returned so the caller validates issuer bindings.
     if (JSON.stringify(current) !== JSON.stringify(observed)) {
@@ -1984,8 +2070,8 @@ export function ensureConfiguredClientAsync(
   });
 }
 
-async function removeAuthEntryFromStoreAsync(store: RawAsyncAuthStore, serverName: string, beforeDelete: () => void): Promise<void> {
-  const account = getAuthEntryAccount(serverName);
+async function removeAuthEntryFromStoreAsync(store: RawAsyncAuthStore, serverName: string, serverUrl: string, beforeDelete: () => void): Promise<void> {
+  const account = getAuthEntryAccount(serverName, serverUrl);
   let manifest: AuthEntryChunkManifest | undefined;
   try {
     if (store.kind !== 'encrypted-file') {
@@ -2028,15 +2114,15 @@ async function removeAuthEntryFromStoreAsync(store: RawAsyncAuthStore, serverNam
  * The legacy plaintext file is removed first so a partial failure can never
  * resurrect removed credentials through legacy migration.
  */
-export function removeAuthEntryAsync(serverName: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void> {
+export function removeAuthEntryAsync(serverName: string, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void> {
   return runCredentialJob(serverName, options, guard ?? {}, 'mutate', async (ctx) => {
     ctx.check();
     let started = false;
     try {
-      await removeAuthEntryFromStoreAsync(ctx.store, serverName, () => {
+      await removeAuthEntryFromStoreAsync(ctx.store, serverName, serverUrl, () => {
         ctx.assertFresh();
         started = true;
-        if (options?.credentialStore !== 'encrypted-file') removeLegacyAuthEntry(serverName, options);
+        if (options?.credentialStore !== 'encrypted-file') removeLegacyAuthEntry(serverName, serverUrl, options);
       });
     } finally {
       if (started) safeEvictAuthEntryCache(serverName, options); // vetoed before deleting: cache preserved
@@ -2045,6 +2131,6 @@ export function removeAuthEntryAsync(serverName: string, options?: AuthStorageOp
   });
 }
 
-export function clearAllCredentialsAsync(serverName: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void> {
-  return removeAuthEntryAsync(serverName, options, guard);
+export function clearAllCredentialsAsync(serverName: string, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void> {
+  return removeAuthEntryAsync(serverName, serverUrl, options, guard);
 }

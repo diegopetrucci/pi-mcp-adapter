@@ -274,7 +274,7 @@ function ensureBackgroundAuthWatcher(
   void watcher.catch(async (error) => {
     if (isAbortError(error, state.owner.signal)) return;
     try {
-      if (await getAuthStatus(serverName, authOptions) === "authenticated") return;
+      if (await getAuthStatus(serverName, serverUrl, authOptions) === "authenticated") return;
     } catch (statusError) {
       if (isAbortError(statusError, state.owner.signal)) return;
     }

@@ -21,7 +21,7 @@ import {
   setOAuthCallbackPort,
   type McpOAuthConfig,
 } from "./mcp-oauth-provider.ts"
-import { getAuthForUrl, saveAuthEntry } from "./mcp-auth.ts"
+import { getAuthForUrl, removeAuthEntry, saveAuthEntry } from "./mcp-auth.ts"
 import { UnauthorizedError } from "@modelcontextprotocol/client"
 import type { OAuthClientInformationFull, OAuthTokens } from "@modelcontextprotocol/client"
 
@@ -250,7 +250,8 @@ describe("McpOAuthProvider", () => {
     it("should return undefined when URL doesn't match", async () => {
       const provider = createProvider()
       
-      // Save client info with different URL
+      // Credentials are keyed by name + URL: drop this provider's own entry, then save one for a different URL
+      removeAuthEntry(serverName, serverUrl)
       saveAuthEntry(serverName, {
         clientInfo: {
           clientId: "stored-client",
@@ -431,7 +432,8 @@ describe("McpOAuthProvider", () => {
     it("should return undefined when URL doesn't match", async () => {
       const provider = createProvider()
       
-      // Save tokens with different URL
+      // Credentials are keyed by name + URL: drop this provider's own entry, then save one for a different URL
+      removeAuthEntry(serverName, serverUrl)
       saveAuthEntry(serverName, {
         tokens: {
           accessToken: "token",

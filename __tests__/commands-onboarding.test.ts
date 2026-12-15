@@ -509,7 +509,7 @@ describe("commands onboarding", () => {
 
     await pendingCallbackRejection;
     expect(result.ok).toBe(true);
-    expect(getAuthEntry("oauth-server")).toBeUndefined();
+    expect(getAuthEntry("oauth-server", "https://example.com/mcp")).toBeUndefined();
     expect(close).toHaveBeenCalledWith("oauth-server");
     expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining("OAuth credentials cleared"), "info");
   });
@@ -520,7 +520,7 @@ describe("commands onboarding", () => {
     const { updateTokens } = await import("../mcp-auth.ts");
     const { openMcpPanel } = await import("../commands.ts");
 
-    updateTokens("legacy", { accessToken: "legacy-token" });
+    updateTokens("legacy", { accessToken: "legacy-token" }, "https://old.example.com/mcp");
     updateTokens("stale", { accessToken: "stale-token" }, "https://old.example.com/mcp");
 
     await openMcpPanel({

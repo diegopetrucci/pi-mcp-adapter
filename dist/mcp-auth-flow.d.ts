@@ -90,15 +90,17 @@ export declare function getValidToken(serverName: string, serverUrl: string, opt
  * Check the authentication status for a server.
  *
  * @param serverName - The name of the MCP server
+ * @param serverUrl - The exact MCP server URL the credentials belong to
  * @returns The current auth status
  */
-export declare function getAuthStatus(serverName: string, options?: AuthenticateOptions): Promise<AuthStatus>;
+export declare function getAuthStatus(serverName: string, serverUrl: string, options?: AuthenticateOptions): Promise<AuthStatus>;
 /**
  * Remove all OAuth credentials for a server.
  *
  * @param serverName - The name of the MCP server
+ * @param serverUrl - The exact MCP server URL the credentials belong to
  */
-export declare function removeAuth(serverName: string, options?: AuthenticateOptions): Promise<void>;
+export declare function removeAuth(serverName: string, serverUrl: string, options?: AuthenticateOptions): Promise<void>;
 /**
  * Check if OAuth is supported for a server configuration.
  * OAuth is supported for HTTP servers unless explicitly disabled.

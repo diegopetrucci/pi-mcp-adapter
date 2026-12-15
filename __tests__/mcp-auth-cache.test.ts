@@ -62,8 +62,8 @@ describe("OAuth credential-entry cache — foundation", () => {
       process.env[STORE_ENV] = store;
       resetTestAuthSecretStore();
 
-      expect(getAuthEntry("counted")).toBeUndefined();
-      expect(getAuthEntry("counted")).toBeUndefined();
+      expect(getAuthEntry("counted", SERVER_URL)).toBeUndefined();
+      expect(getAuthEntry("counted", SERVER_URL)).toBeUndefined();
       expect(getTestAuthSecretStoreReadCount()).toBe(2);
 
       resetAuthEntryCache();
@@ -82,7 +82,7 @@ describe("OAuth credential-entry cache — foundation", () => {
       process.env[STORE_ENV] = store;
       resetTestAuthSecretStore();
 
-      expect(() => getAuthEntry("counted")).toThrow();
+      expect(() => getAuthEntry("counted", SERVER_URL)).toThrow();
       expect(getTestAuthSecretStoreReadCount()).toBe(1);
     }
     if (recoveryBefore === undefined) delete process.env[DISABLE_KEYRING_RECOVERY_ENV];
@@ -111,13 +111,13 @@ describe("OAuth credential-entry cache — coherence", () => {
     enableAuthEntryCache();
     resetAuthEntryCache();
     const before = getTestAuthSecretStoreReadCount();
-    expect(getAuthEntry("present")?.tokens?.accessToken).toBe("a");
-    expect(getAuthEntry("present")?.tokens?.accessToken).toBe("a");
+    expect(getAuthEntry("present", SERVER_URL)?.tokens?.accessToken).toBe("a");
+    expect(getAuthEntry("present", SERVER_URL)?.tokens?.accessToken).toBe("a");
     expect(getTestAuthSecretStoreReadCount() - before).toBe(1);
 
     const absentBefore = getTestAuthSecretStoreReadCount();
-    expect(getAuthEntry("absent")).toBeUndefined();
-    expect(getAuthEntry("absent")).toBeUndefined();
+    expect(getAuthEntry("absent", SERVER_URL)).toBeUndefined();
+    expect(getAuthEntry("absent", SERVER_URL)).toBeUndefined();
     expect(getTestAuthSecretStoreReadCount() - absentBefore).toBe(1);
   });
 
@@ -125,13 +125,13 @@ describe("OAuth credential-entry cache — coherence", () => {
     enableAuthEntryCache();
     saveAuthEntry("entry", { tokens: { accessToken: "old" } }, SERVER_URL);
     const before = getTestAuthSecretStoreReadCount();
-    expect(getAuthEntry("entry")?.tokens?.accessToken).toBe("old");
+    expect(getAuthEntry("entry", SERVER_URL)?.tokens?.accessToken).toBe("old");
     expect(getTestAuthSecretStoreReadCount() - before).toBe(0);
     updateTokens("entry", { accessToken: "new" }, SERVER_URL);
-    expect(getAuthEntry("entry")?.tokens?.accessToken).toBe("new");
-    removeAuthEntry("entry");
+    expect(getAuthEntry("entry", SERVER_URL)?.tokens?.accessToken).toBe("new");
+    removeAuthEntry("entry", SERVER_URL);
     const beforeAbsentRead = getTestAuthSecretStoreReadCount();
-    expect(getAuthEntry("entry")).toBeUndefined();
+    expect(getAuthEntry("entry", SERVER_URL)).toBeUndefined();
     expect(getTestAuthSecretStoreReadCount() - beforeAbsentRead).toBeGreaterThan(0);
   });
 
@@ -142,14 +142,14 @@ describe("OAuth credential-entry cache — coherence", () => {
     }, SERVER_URL);
     enableAuthEntryCache();
     resetAuthEntryCache();
-    const entry = getAuthEntry("aliased")!;
+    const entry = getAuthEntry("aliased", SERVER_URL)!;
     entry.tokens!.issuer = "https://evil.example";
     entry.clientInfo!.redirectUris!.push("https://evil.example");
-    const onHit = getAuthEntry("aliased")!;
+    const onHit = getAuthEntry("aliased", SERVER_URL)!;
     expect(onHit.tokens?.issuer).toBeUndefined();
     expect(onHit.clientInfo?.redirectUris).toEqual(["https://a.example"]);
     onHit.tokens!.issuer = "https://also-evil.example";
-    expect(getAuthEntry("aliased")?.tokens?.issuer).toBeUndefined();
+    expect(getAuthEntry("aliased", SERVER_URL)?.tokens?.issuer).toBeUndefined();
 
     resetAuthEntryCache();
     const before = getTestAuthSecretStoreReadCount();
@@ -158,7 +158,7 @@ describe("OAuth credential-entry cache — coherence", () => {
     expect(getTestAuthSecretStoreReadCount() - before).toBe(2);
 
     const beforeOrdinaryRead = getTestAuthSecretStoreReadCount();
-    expect(getAuthEntry("aliased")).toBeDefined();
+    expect(getAuthEntry("aliased", SERVER_URL)).toBeDefined();
     expect(getTestAuthSecretStoreReadCount() - beforeOrdinaryRead).toBe(1);
   });
 
@@ -168,7 +168,7 @@ describe("OAuth credential-entry cache — coherence", () => {
     enableAuthEntryCache();
     resetAuthEntryCache();
 
-    expect(getAuthEntry("inspected")).toBeDefined();
+    expect(getAuthEntry("inspected", SERVER_URL)).toBeDefined();
     const before = getTestAuthSecretStoreReadCount();
 
     expect(inspectAuthForUrl("inspected", SERVER_URL).status).toBe("present");
@@ -178,16 +178,16 @@ describe("OAuth credential-entry cache — coherence", () => {
   it("does not cache store failures and reconstructs chunked entries once", () => {
     enableAuthEntryCache();
     process.env[STORE_ENV] = "unavailable";
-    expect(() => getAuthEntry("failing")).toThrow(/OS secure credential store/);
-    expect(() => getAuthEntry("failing")).toThrow(/OS secure credential store/);
+    expect(() => getAuthEntry("failing", SERVER_URL)).toThrow(/OS secure credential store/);
+    expect(() => getAuthEntry("failing", SERVER_URL)).toThrow(/OS secure credential store/);
     process.env[STORE_ENV] = "memory";
-    expect(getAuthEntry("failing")).toBeUndefined();
+    expect(getAuthEntry("failing", SERVER_URL)).toBeUndefined();
 
     saveAuthEntry("chunked", { tokens: { accessToken: "x".repeat(5000) } }, SERVER_URL);
     resetAuthEntryCache();
-    getAuthEntry("chunked");
+    getAuthEntry("chunked", SERVER_URL);
     const afterFirst = getTestAuthSecretStoreReadCount();
-    expect(getAuthEntry("chunked")?.tokens?.accessToken).toHaveLength(5000);
+    expect(getAuthEntry("chunked", SERVER_URL)?.tokens?.accessToken).toHaveLength(5000);
     expect(getTestAuthSecretStoreReadCount()).toBe(afterFirst);
   });
 
@@ -205,16 +205,16 @@ describe("OAuth credential-entry cache — coherence", () => {
 
     process.env[STORE_ENV] = "writefailing";
     const beforeFailures = getTestAuthSecretStoreReadCount();
-    expect(() => getAuthEntry("conversion-cache")).toThrow(/write OAuth credentials/);
-    expect(() => getAuthEntry("conversion-cache")).toThrow(/write OAuth credentials/);
+    expect(() => getAuthEntry("conversion-cache", SERVER_URL)).toThrow(/write OAuth credentials/);
+    expect(() => getAuthEntry("conversion-cache", SERVER_URL)).toThrow(/write OAuth credentials/);
     expect(getTestAuthSecretStoreReadCount() - beforeFailures).toBeGreaterThan(2);
     expect(getTestAuthSecretStoreEntries().some(([account]) => account.includes(".chunk."))).toBe(true);
 
     process.env[STORE_ENV] = "memory";
-    expect(getAuthEntry("conversion-cache")?.tokens?.accessToken).toBe(token);
+    expect(getAuthEntry("conversion-cache", SERVER_URL)?.tokens?.accessToken).toBe(token);
     expect(getTestAuthSecretStoreEntries()).toHaveLength(1);
     const afterSuccess = getTestAuthSecretStoreReadCount();
-    expect(getAuthEntry("conversion-cache")?.tokens?.accessToken).toBe(token);
+    expect(getAuthEntry("conversion-cache", SERVER_URL)?.tokens?.accessToken).toBe(token);
     expect(getTestAuthSecretStoreReadCount()).toBe(afterSuccess);
   });
 
@@ -223,8 +223,8 @@ describe("OAuth credential-entry cache — coherence", () => {
     saveAuthEntry("gated", { tokens: { accessToken: "a" } }, SERVER_URL);
     const before = getTestAuthSecretStoreReadCount();
 
-    expect(getAuthEntry("gated")).toBeDefined();
-    expect(getAuthEntry("gated")).toBeDefined();
+    expect(getAuthEntry("gated", SERVER_URL)).toBeDefined();
+    expect(getAuthEntry("gated", SERVER_URL)).toBeDefined();
 
     expect(getTestAuthSecretStoreReadCount() - before).toBe(2);
   });
@@ -236,9 +236,9 @@ describe("OAuth credential-entry cache — coherence", () => {
       unexpected: true,
     } as unknown as AuthEntry, SERVER_URL);
 
-    const onHit = getAuthEntry("normalized");
+    const onHit = getAuthEntry("normalized", SERVER_URL);
     resetAuthEntryCache();
-    const onMiss = getAuthEntry("normalized");
+    const onMiss = getAuthEntry("normalized", SERVER_URL);
 
     expect(onHit).toEqual({ tokens: { accessToken: "a" }, serverUrl: SERVER_URL });
     expect(onMiss).toEqual(onHit);
@@ -258,22 +258,22 @@ describe("OAuth credential-entry cache — invalidation", () => {
     enableAuthEntryCache();
     saveAuthEntry("rotated", { tokens: { accessToken: "old" } }, SERVER_URL);
     writeBehindTheCache("rotated", "new");
-    expect(getAuthEntry("rotated")?.tokens?.accessToken).toBe("old");
+    expect(getAuthEntry("rotated", SERVER_URL)?.tokens?.accessToken).toBe("old");
     invalidateAuthEntryCache("rotated");
-    expect(getAuthEntry("rotated")?.tokens?.accessToken).toBe("new");
+    expect(getAuthEntry("rotated", SERVER_URL)?.tokens?.accessToken).toBe("new");
 
-    expect(getAuthEntry("appearing")).toBeUndefined();
+    expect(getAuthEntry("appearing", SERVER_URL)).toBeUndefined();
     writeBehindTheCache("appearing", "created");
-    expect(getAuthEntry("appearing")).toBeUndefined();
+    expect(getAuthEntry("appearing", SERVER_URL)).toBeUndefined();
     invalidateAuthEntryCache("appearing");
-    expect(getAuthEntry("appearing")?.tokens?.accessToken).toBe("created");
+    expect(getAuthEntry("appearing", SERVER_URL)?.tokens?.accessToken).toBe("created");
 
     process.env[STORE_ENV] = "sizelimited";
     const token = "x".repeat(5000);
     saveAuthEntry("chunked", { tokens: { accessToken: token } }, SERVER_URL);
     invalidateAuthEntryCache("chunked");
     const before = getTestAuthSecretStoreReadCount();
-    expect(getAuthEntry("chunked")?.tokens?.accessToken).toBe(token);
+    expect(getAuthEntry("chunked", SERVER_URL)?.tokens?.accessToken).toBe(token);
     expect(getTestAuthSecretStoreReadCount() - before).toBeGreaterThan(1);
   });
 
@@ -283,13 +283,13 @@ describe("OAuth credential-entry cache — invalidation", () => {
     saveAuthEntry("drop", { tokens: { accessToken: "d" } }, SERVER_URL);
     invalidateAuthEntryCache("drop");
     const before = getTestAuthSecretStoreReadCount();
-    expect(getAuthEntry("keep")?.tokens?.accessToken).toBe("k");
+    expect(getAuthEntry("keep", SERVER_URL)?.tokens?.accessToken).toBe("k");
     expect(getTestAuthSecretStoreReadCount() - before).toBe(0);
 
     process.env[DISABLE_ENV] = "1";
     expect(() => invalidateAuthEntryCache("keep")).not.toThrow();
     const beforeDisabledRead = getTestAuthSecretStoreReadCount();
-    expect(getAuthEntry("keep")?.tokens?.accessToken).toBe("k");
+    expect(getAuthEntry("keep", SERVER_URL)?.tokens?.accessToken).toBe("k");
     expect(getTestAuthSecretStoreReadCount() - beforeDisabledRead).toBe(1);
   });
 
@@ -297,12 +297,12 @@ describe("OAuth credential-entry cache — invalidation", () => {
   it("evicts a removed credential even when the gate is turned off", () => {
     enableAuthEntryCache();
     saveAuthEntry("toggled", { tokens: { accessToken: "t" } }, SERVER_URL);
-    expect(getAuthEntry("toggled")).toBeDefined();
+    expect(getAuthEntry("toggled", SERVER_URL)).toBeDefined();
 
     process.env[DISABLE_ENV] = "1";
-    removeAuthEntry("toggled");
+    removeAuthEntry("toggled", SERVER_URL);
     delete process.env[DISABLE_ENV];
 
-    expect(getAuthEntry("toggled")).toBeUndefined();
+    expect(getAuthEntry("toggled", SERVER_URL)).toBeUndefined();
   });
 });

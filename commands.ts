@@ -479,6 +479,23 @@ export async function logoutServer(
     return { ok: false, message };
   }
 
+  // Resolve the URL before closing anything: credentials are addressed by (name, URL).
+  // resolveServerUrl embeds the interpolated URL in its exceptions; redact it
+  // because the URL can carry userinfo or interpolated secrets.
+  let serverUrl: string | undefined;
+  try {
+    serverUrl = resolveServerUrl(definition);
+  } catch {
+    const message = `Server "${sanitizeTerminalText(serverName)}" has an invalid or unresolvable URL; credentials were not cleared.`;
+    if (ui) ui.notify(message, "error");
+    return { ok: false, message };
+  }
+  if (!serverUrl) {
+    const message = `Server "${sanitizeTerminalText(serverName)}" has no URL configured; credentials were not cleared.`;
+    if (ui) ui.notify(message, "error");
+    return { ok: false, message };
+  }
+
   const signal = state.owner?.signal;
   try {
     await state.manager.close(serverName);
@@ -493,7 +510,7 @@ export async function logoutServer(
 
   state.owner?.throwIfInactive();
   try {
-    await removeAuth(serverName, { authStorageOptions: state.authStorageOptions, signal, runtime: state.oauthRuntime });
+    await removeAuth(serverName, serverUrl, { authStorageOptions: state.authStorageOptions, signal, runtime: state.oauthRuntime });
   } catch (error) {
     if (isAbortError(error, signal)) throw error;
     const message = error instanceof Error ? error.message : String(error);
@@ -506,7 +523,7 @@ export async function logoutServer(
   state.owner?.throwIfInactive();
   updateStatusBar(state);
 
-  const message = `OAuth credentials cleared for "${serverName}". Run /mcp-auth ${serverName} to authenticate again.`;
+  const message = `OAuth credentials cleared for "${serverName}" at its configured endpoint. Run /mcp-auth ${serverName} to authenticate again.`;
   if (ui) ui.notify(message, "info");
   return { ok: true, message };
 }

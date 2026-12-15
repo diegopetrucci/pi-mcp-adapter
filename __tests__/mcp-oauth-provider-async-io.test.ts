@@ -165,13 +165,13 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
         await saveAuthEntryAsync("s", { serverUrl: URL_ }, URL_);
         resetAuthEntryCache();
         const blocker = gate("get");
-        const first = getAuthEntryAsync("s"); // holds the lane
+        const first = getAuthEntryAsync("s", URL_); // holds the lane
         await blocker.started;
         const tokens = updateTokensAsync("s", { accessToken: "tok" }, URL_);
         const client = updateClientInfoAsync("s", { clientId: "cid" }, URL_);
         blocker.release();
         await Promise.all([first, tokens, client]);
-        const entry = await getAuthEntryAsync("s");
+        const entry = await getAuthEntryAsync("s", URL_);
         expect(entry?.tokens?.accessToken).toBe("tok");
         expect(entry?.clientInfo?.clientId).toBe("cid");
         expect(stored(rootOf("tok")!).clientInfo.clientId).toBe("cid");
@@ -179,19 +179,19 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
 
       it("a read admitted after a queued save/removal observes it (presence and absence)", async () => {
         await saveAuthEntryAsync("s", { tokens: { accessToken: "old" } }, URL_);
-        await getAuthEntryAsync("s"); // warm cache when enabled
+        await getAuthEntryAsync("s", URL_); // warm cache when enabled
         const hold = gate("set");
         const save = updateTokensAsync("s", { accessToken: "new" }, URL_);
         await hold.started;
-        const afterSave = getAuthEntryAsync("s");
+        const afterSave = getAuthEntryAsync("s", URL_);
         hold.release();
         await save;
         expect((await afterSave)?.tokens?.accessToken).toBe("new");
 
         const holdDel = gate("del");
-        const removal = removeAuthEntryAsync("s");
+        const removal = removeAuthEntryAsync("s", URL_);
         await holdDel.started;
-        const afterRemoval = getAuthEntryAsync("s");
+        const afterRemoval = getAuthEntryAsync("s", URL_);
         holdDel.release();
         await removal;
         expect(await afterRemoval).toBeUndefined();
@@ -201,27 +201,27 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
         await saveAuthEntryAsync("s", { tokens: { accessToken: "old" } }, URL_);
         resetAuthEntryCache();
         const hold = gate("get");
-        const early = getAuthEntryAsync("s");
+        const early = getAuthEntryAsync("s", URL_);
         await hold.started;
         const save = updateTokensAsync("s", { accessToken: "newer" }, URL_);
         hold.release();
         expect((await early)?.tokens?.accessToken).toBe("old");
         await save;
-        expect((await getAuthEntryAsync("s"))?.tokens?.accessToken).toBe("newer");
+        expect((await getAuthEntryAsync("s", URL_))?.tokens?.accessToken).toBe("newer");
       });
 
       it("an out-of-queue invalidation during a read prevents publishing that read", async () => {
         await saveAuthEntryAsync("s", { tokens: { accessToken: "a" } }, URL_);
         resetAuthEntryCache();
         const hold = gate("get");
-        const read = getAuthEntryAsync("s");
+        const read = getAuthEntryAsync("s", URL_);
         await hold.started;
         invalidateAuthEntryCache("s");
         backing.set(rootOf("\"a\"")!, JSON.stringify({ tokens: { accessToken: "b" }, serverUrl: URL_ }));
         hold.release();
         // The stale snapshot is never used: the job re-reads inside itself and sees the newer state.
         expect((await read)?.tokens?.accessToken).toBe("b");
-        expect((await getAuthEntryAsync("s"))?.tokens?.accessToken).toBe("b");
+        expect((await getAuthEntryAsync("s", URL_))?.tokens?.accessToken).toBe("b");
       });
 
       describe("issuer backfill is a conditional patch", () => {
@@ -248,20 +248,21 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
           expect(stored(rootOf("t1")!).tokens.issuer).toBeDefined();
         });
 
-        it("racing a URL replacement: no wrong binding, nothing returned", async () => {
+        it("racing a save for another URL: that entry stays independent and unbound, this URL's binding is unaffected", async () => {
           await saveAuthEntryAsync("s", { tokens: { accessToken: "t1" } }, URL_);
           resetAuthEntryCache();
           const provider = await withIssuer(newProvider("s"));
           const hold = gate("get");
           const pending = provider.tokens();
           await hold.started;
-          const replace = updateTokensAsync("s", { accessToken: "other-url" }, "https://other.example.com/mcp");
+          const other = updateTokensAsync("s", { accessToken: "other-url" }, "https://other.example.com/mcp");
           hold.release();
-          expect(await pending).toBeUndefined();
-          await replace;
+          expect((await pending)?.access_token).toBe("t1");
+          await other;
           const entry = stored(rootOf("other-url")!);
           expect(entry.serverUrl).toBe("https://other.example.com/mcp");
           expect(entry.tokens.issuer).toBeUndefined();
+          expect(stored(rootOf("t1")!).tokens.issuer).toBeDefined();
         });
 
         it("racing an issuer replacement: the new issuer is not overwritten and the mismatch surfaces", async () => {
@@ -323,7 +324,7 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
   describe("cancellation vs commit and authority", () => {
     it("a revoked authority while a job waits cancels it without any write", async () => {
       const hold = gate("get");
-      const blocker = getAuthEntryAsync("s", undefined, {}, { migrateLegacy: false });
+      const blocker = getAuthEntryAsync("s", URL_, undefined, {}, { migrateLegacy: false });
       await hold.started;
       const authority = captureOAuthAuthority("s");
       const save = updateTokensAsync("s", { accessToken: "late" }, URL_, undefined, { authority });
@@ -340,10 +341,10 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
       const save = updateTokensAsync("s", { accessToken: "inflight" }, URL_);
       await hold.started;
       expect(hasPendingOAuthCredentialJobs("s")).toBe(true);
-      const clear = removeAuthEntryAsync("s");
+      const clear = removeAuthEntryAsync("s", URL_);
       hold.release();
       await Promise.all([save, clear]);
-      expect(await getAuthEntryAsync("s")).toBeUndefined();
+      expect(await getAuthEntryAsync("s", URL_)).toBeUndefined();
       expect(backing.size).toBe(0);
       await tick();
       expect(hasPendingOAuthCredentialJobs("s")).toBe(false);
@@ -359,15 +360,15 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
       hold.release();
       expect(((await outcome) as Error).message).toBe("stop");
       expect(stored(rootOf("committed")!).tokens.accessToken).toBe("committed");
-      expect((await getAuthEntryAsync("s"))?.tokens?.accessToken).toBe("committed");
+      expect((await getAuthEntryAsync("s", URL_))?.tokens?.accessToken).toBe("committed");
     });
 
     it("an aborted waiting reader rejects early and leaves the queue", async () => {
       const hold = gate("get");
-      const first = getAuthEntryAsync("s");
+      const first = getAuthEntryAsync("s", URL_);
       await hold.started;
       const controller = new AbortController();
-      const waiting = getAuthEntryAsync("s", undefined, { signal: controller.signal });
+      const waiting = getAuthEntryAsync("s", URL_, undefined, { signal: controller.signal });
       controller.abort(new Error("stop"));
       await expect(waiting).rejects.toThrow("stop");
       hold.release();
@@ -378,9 +379,9 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
     it("an aborted in-flight reader rejects promptly while the lane stays held until the native call settles", async () => {
       const hold = gate("get");
       const controller = new AbortController();
-      const read = getAuthEntryAsync("s", undefined, { signal: controller.signal });
+      const read = getAuthEntryAsync("s", URL_, undefined, { signal: controller.signal });
       await hold.started;
-      const next = getAuthEntryAsync("t");
+      const next = getAuthEntryAsync("t", URL_);
       controller.abort(new Error("stop"));
       await expect(read).rejects.toThrow("stop");
       await tick();
@@ -392,7 +393,7 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
     it("provider invalidateCredentials('all') is checked against provider authority at execution", async () => {
       await saveAuthEntryAsync("s", { tokens: { accessToken: "keep" } }, URL_);
       const hold = gate("get");
-      const blocker = getAuthEntryAsync("s", undefined, {}, { migrateLegacy: false });
+      const blocker = getAuthEntryAsync("s", URL_, undefined, {}, { migrateLegacy: false });
       await hold.started;
       const provider = newProvider("s");
       const clear = provider.invalidateCredentials("all");
@@ -418,7 +419,7 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
       }
     }
     async function expectReadsOneOf(expected: string[]) {
-      const entry = await getAuthEntryAsync("big");
+      const entry = await getAuthEntryAsync("big", URL_);
       expect(expected).toContain(entry?.tokens?.accessToken[0]);
       assertRootsResolve();
     }
@@ -474,19 +475,19 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
       FakeAsyncEntry.prototype.deleteCredential = async function (this: FakeAsyncEntry) { order.push(isChunk(this.account) ? "chunk" : "root"); return origDel.call(this); };
       try {
         failOnce("del", isChunk);
-        await expect(removeAuthEntryAsync("big")).rejects.toBeInstanceOf(OAuthCredentialCleanupError);
+        await expect(removeAuthEntryAsync("big", URL_)).rejects.toBeInstanceOf(OAuthCredentialCleanupError);
       } finally {
         FakeAsyncEntry.prototype.deleteCredential = origDel;
       }
       expect(order[0]).toBe("root");
-      expect(await getAuthEntryAsync("big")).toBeUndefined();
+      expect(await getAuthEntryAsync("big", URL_)).toBeUndefined();
       assertRootsResolve();
     });
 
     it("a root removal failure leaves root and chunks intact", async () => {
       await saveAuthEntryAsync("big", big("x"), URL_);
       failOnce("del", account => !isChunk(account));
-      await expect(removeAuthEntryAsync("big")).rejects.toThrow(/Failed to remove/);
+      await expect(removeAuthEntryAsync("big", URL_)).rejects.toThrow(/Failed to remove/);
       await expectReadsOneOf(["x"]);
     });
   });
@@ -496,8 +497,8 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
       process.env.PI_MCP_ADAPTER_TEST_AUTH_STORE = "not-a-real-mode";
       process.env.PI_MCP_ADAPTER_DISABLE_AUTH_CACHE = "1";
       await updateTokensAsync("s", { accessToken: "t" }, URL_);
-      expect((await getAuthEntryAsync("s"))?.tokens?.accessToken).toBe("t");
-      await removeAuthEntryAsync("s");
+      expect((await getAuthEntryAsync("s", URL_))?.tokens?.accessToken).toBe("t");
+      await removeAuthEntryAsync("s", URL_);
       expect(syncCalls).toEqual([]);
       expect(asyncCalls.length).toBeGreaterThan(0);
     });
@@ -507,20 +508,20 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
       process.env.PI_CODING_AGENT_DIR = dir;
       process.env.PI_MCP_ADAPTER_OAUTH_FILE_KEY = key;
       const hold = gate("get");
-      const stalled = getAuthEntryAsync("native");
+      const stalled = getAuthEntryAsync("native", URL_);
       await hold.started;
       const options = { credentialStore: "encrypted-file" as const };
       await updateTokensAsync("enc", { accessToken: "file-token" }, URL_, options);
-      expect((await getAuthEntryAsync("enc", options))?.tokens?.accessToken).toBe("file-token");
-      await removeAuthEntryAsync("enc", options);
-      expect(await getAuthEntryAsync("enc", options)).toBeUndefined();
+      expect((await getAuthEntryAsync("enc", URL_, options))?.tokens?.accessToken).toBe("file-token");
+      await removeAuthEntryAsync("enc", URL_, options);
+      expect(await getAuthEntryAsync("enc", URL_, options)).toBeUndefined();
       hold.release();
       await stalled;
     });
 
     it("an aborted queued job is unlinked at once and never starts", async () => {
       const hold = gate("get");
-      const first = getAuthEntryAsync("a");
+      const first = getAuthEntryAsync("a", URL_);
       await hold.started;
       const controller = new AbortController();
       const queued = updateTokensAsync("b", { accessToken: "secret-payload" }, URL_, undefined, { signal: controller.signal });
@@ -547,14 +548,14 @@ describe("McpOAuthProvider credential I/O: whole-operation async jobs", () => {
       expect(readFileSync(file, "utf8")).toContain("legacy");
       // Not published: a normal read still performs I/O (and then migrates).
       asyncCalls.length = 0;
-      await getAuthEntryAsync("leg");
+      await getAuthEntryAsync("leg", URL_);
       expect(asyncCalls.length).toBeGreaterThan(0);
       expect(syncCalls).toEqual([]);
     });
 
     it("reports unavailable store as status instead of throwing, and reads oauth state", async () => {
       await saveAuthEntryAsync("s", { oauthState: "st" }, URL_);
-      expect(await getOAuthStateAsync("s")).toBe("st");
+      expect(await getOAuthStateAsync("s", URL_)).toBe("st");
       failOnce("get", () => true, "keychain locked");
       const status = await inspectAuthForUrlAsync("s", URL_);
       expect(status.status).toBe("unavailable");
@@ -611,7 +612,7 @@ else{if(i.operation==='write')s[i.account]=i.payload;else delete s[i.account];fs
       failOnce("set", isChunk);
       await expect(saveAuthEntryAsync("big", big("x"), URL_)).rejects.toThrow(/Failed to write/);
       expect(new Map(backing)).toEqual(before);
-      expect((await getAuthEntryAsync("big"))?.tokens?.accessToken[0]).toBe("x");
+      expect((await getAuthEntryAsync("big", URL_))?.tokens?.accessToken[0]).toBe("x");
       resolves();
     });
 
@@ -640,7 +641,7 @@ else{if(i.operation==='write')s[i.account]=i.payload;else delete s[i.account];fs
       failChunkWrite = true;
       expect(() => saveAuthEntry("bigs", big("x"), URL_)).toThrow(/Failed to write/);
       expect(new Map(mem)).toEqual(before);
-      expect(getAuthEntry("bigs")?.tokens?.accessToken[0]).toBe("x");
+      expect(getAuthEntry("bigs", URL_)?.tokens?.accessToken[0]).toBe("x");
     });
 
     it("2: an out-of-queue invalidation during a client-info update's read never lets the stale read overwrite a newer token", async () => {
@@ -653,7 +654,7 @@ else{if(i.operation==='write')s[i.account]=i.payload;else delete s[i.account];fs
       backing.set(rootOf("\"a\"")!, JSON.stringify({ tokens: { accessToken: "b" }, serverUrl: URL_ }));
       hold.release();
       await update;
-      const entry = await getAuthEntryAsync("s");
+      const entry = await getAuthEntryAsync("s", URL_);
       expect(entry?.tokens?.accessToken).toBe("b");
       expect(entry?.clientInfo?.clientId).toBe("cid");
     });
@@ -671,7 +672,25 @@ else{if(i.operation==='write')s[i.account]=i.payload;else delete s[i.account];fs
       expect(backing.size).toBe(0);
     });
 
-    it("3: a configured-client stub is skipped (and its stale result discarded) when a queued save replaced the URL", async () => {
+    it("3: a configured-client stub is skipped (and its stale result discarded) when a queued save changed the same URL's entry", async () => {
+      process.env.PI_MCP_ADAPTER_DISABLE_AUTH_CACHE = "1";
+      await saveAuthEntryAsync("s", { tokens: { accessToken: "old" } }, URL_);
+      const provider = await withIssuer(newProvider("s", { clientId: "cid" }));
+      const hold = gate("get");
+      const info = provider.clientInformation();
+      await hold.started;
+      const refresh = updateTokensAsync("s", { accessToken: "new" }, URL_); // queued behind the read
+      hold.release();
+      expect((await info)?.client_id).toBe("cid");
+      await refresh;
+      const entry = await getAuthEntryAsync("s", URL_);
+      expect(entry?.serverUrl).toBe(URL_);
+      expect(entry?.tokens?.accessToken).toBe("new");
+      expect(entry?.clientInfo).toBeUndefined(); // the stub write was skipped, not applied over the refreshed entry
+      expect(JSON.stringify(entry)).not.toContain("secret");
+    });
+
+    it("3b: a queued save for another URL neither skips this URL's configured-client stub nor is touched by it", async () => {
       process.env.PI_MCP_ADAPTER_DISABLE_AUTH_CACHE = "1";
       const OTHER = "https://other.example.com/mcp";
       await saveAuthEntryAsync("s", { tokens: { accessToken: "old" } }, URL_);
@@ -679,14 +698,17 @@ else{if(i.operation==='write')s[i.account]=i.payload;else delete s[i.account];fs
       const hold = gate("get");
       const info = provider.clientInformation();
       await hold.started;
-      const replace = updateTokensAsync("s", { accessToken: "new" }, OTHER); // queued behind the read
+      const other = updateTokensAsync("s", { accessToken: "other-new" }, OTHER); // queued behind the read
       hold.release();
       expect((await info)?.client_id).toBe("cid");
-      await replace;
-      const entry = await getAuthEntryAsync("s");
-      expect(entry?.serverUrl).toBe(OTHER);
-      expect(entry?.tokens?.accessToken).toBe("new");
-      expect(JSON.stringify(entry)).not.toContain("secret");
+      await other;
+      const own = await getAuthEntryAsync("s", URL_);
+      expect(own?.tokens?.accessToken).toBe("old");
+      expect(own?.clientInfo).toMatchObject({ clientId: "cid", configPreRegistered: true });
+      expect(JSON.stringify(own)).not.toContain("secret");
+      const otherEntry = await getAuthEntryAsync("s", OTHER);
+      expect(otherEntry?.tokens?.accessToken).toBe("other-new");
+      expect(otherEntry?.clientInfo).toBeUndefined();
     });
 
     it("4: Linux recovery on async paths does not block the event loop or the encrypted-file lane", async () => {
@@ -706,11 +728,11 @@ else{if(i.operation==='write')s[i.account]=i.payload;else delete s[i.account];fs
       failOnce("get", () => true, "Couldn't access platform storage: KeyRevoked");
       let settled = false;
       const t0 = Date.now();
-      const recovering = getAuthEntryAsync("rec").then(v => { settled = true; return v; });
+      const recovering = getAuthEntryAsync("rec", URL_).then(v => { settled = true; return v; });
       await new Promise(resolve => setTimeout(resolve, 100)); // helper is now stalled
       const options = { credentialStore: "encrypted-file" as const };
       await updateTokensAsync("enc", { accessToken: "file-token" }, URL_, options);
-      expect((await getAuthEntryAsync("enc", options))?.tokens?.accessToken).toBe("file-token");
+      expect((await getAuthEntryAsync("enc", URL_, options))?.tokens?.accessToken).toBe("file-token");
       expect(Date.now() - t0).toBeLessThan(900);
       expect(settled).toBe(false);
       expect(await recovering).toBeUndefined();
@@ -750,28 +772,28 @@ else{if(i.operation==='write')s[i.account]=i.payload;else delete s[i.account];fs
         await saveAuthEntryAsync("big", big("x"), URL_);
         await abortAt("set", isChunk, signal => saveAuthEntryAsync("big", big("y"), URL_, undefined, { signal }));
         resolves();
-        expect((await getAuthEntryAsync("big"))?.tokens?.accessToken[0]).toBe("y");
+        expect((await getAuthEntryAsync("big", URL_))?.tokens?.accessToken[0]).toBe("y");
       });
 
       it("abort while the root write is in flight: write completes, roots resolve, cache reflects the commit", async () => {
         await saveAuthEntryAsync("big", big("x"), URL_);
         await abortAt("set", a => !isChunk(a), signal => saveAuthEntryAsync("big", big("y"), URL_, undefined, { signal }));
         resolves();
-        expect((await getAuthEntryAsync("big"))?.tokens?.accessToken[0]).toBe("y");
+        expect((await getAuthEntryAsync("big", URL_))?.tokens?.accessToken[0]).toBe("y");
         asyncCalls.length = 0;
         resetAuthEntryCache();
-        expect((await getAuthEntryAsync("big"))?.tokens?.accessToken[0]).toBe("y");
+        expect((await getAuthEntryAsync("big", URL_))?.tokens?.accessToken[0]).toBe("y");
       });
 
       it("abort during removal (root, then chunk): removal completes and nothing live references missing chunks", async () => {
         await saveAuthEntryAsync("big", big("x"), URL_);
-        await abortAt("del", a => !isChunk(a), signal => removeAuthEntryAsync("big", undefined, { signal }));
+        await abortAt("del", a => !isChunk(a), signal => removeAuthEntryAsync("big", URL_, undefined, { signal }));
         resolves();
-        expect(await getAuthEntryAsync("big")).toBeUndefined();
+        expect(await getAuthEntryAsync("big", URL_)).toBeUndefined();
         await saveAuthEntryAsync("big", big("x"), URL_);
-        await abortAt("del", isChunk, signal => removeAuthEntryAsync("big", undefined, { signal }));
+        await abortAt("del", isChunk, signal => removeAuthEntryAsync("big", URL_, undefined, { signal }));
         resolves();
-        expect(await getAuthEntryAsync("big")).toBeUndefined();
+        expect(await getAuthEntryAsync("big", URL_)).toBeUndefined();
       });
     });
   });
@@ -779,7 +801,7 @@ else{if(i.operation==='write')s[i.account]=i.payload;else delete s[i.account];fs
   describe("second-round corrections", () => {
     const OTHER = "https://other.example.com/mcp";
 
-    it("1a: a configured-client stub never erases tokens refreshed for another URL while its read was pending", async () => {
+    it("1a: a configured-client stub for one URL never touches tokens refreshed for another URL while its read was pending", async () => {
       process.env.PI_MCP_ADAPTER_DISABLE_AUTH_CACHE = "1";
       await saveAuthEntryAsync("s", { tokens: { accessToken: "old" } }, OTHER);
       const provider = await withIssuer(newProvider("s", { clientId: "cid" }));
@@ -790,9 +812,10 @@ else{if(i.operation==='write')s[i.account]=i.payload;else delete s[i.account];fs
       hold.release();
       await info;
       await refresh;
-      const entry = await getAuthEntryAsync("s");
+      const entry = await getAuthEntryAsync("s", OTHER);
       expect(entry?.serverUrl).toBe(OTHER);
       expect(entry?.tokens?.accessToken).toBe("new");
+      expect(entry?.clientInfo).toBeUndefined();
     });
 
     it("1b: a skipped stub write still validates the winning same-URL issuer before exposing the configured secret", async () => {
@@ -811,13 +834,13 @@ else{if(i.operation==='write')s[i.account]=i.payload;else delete s[i.account];fs
     it("2: a removal vetoed after its manifest lookup deletes nothing and keeps the cache", async () => {
       delete process.env.PI_MCP_ADAPTER_DISABLE_AUTH_CACHE;
       await saveAuthEntryAsync("s", { tokens: { accessToken: "keep" } }, URL_);
-      await getAuthEntryAsync("s");
+      await getAuthEntryAsync("s", URL_);
       const file = getAuthEntryFilePath("s");
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, JSON.stringify({ tokens: { accessToken: "legacy" }, serverUrl: URL_ }));
       let revoked = false;
       const hold = gate("get"); // the manifest lookup
-      const removal = removeAuthEntryAsync("s", undefined, { authority: () => { if (revoked) throw new Error("revoked"); } });
+      const removal = removeAuthEntryAsync("s", URL_, undefined, { authority: () => { if (revoked) throw new Error("revoked"); } });
       await hold.started;
       revoked = true;
       hold.release();
@@ -825,7 +848,7 @@ else{if(i.operation==='write')s[i.account]=i.payload;else delete s[i.account];fs
       expect(asyncCalls.some(c => c.startsWith("del:"))).toBe(false);
       expect(readFileSync(file, "utf8")).toContain("legacy");
       const before = asyncCalls.length;
-      expect((await getAuthEntryAsync("s"))?.tokens?.accessToken).toBe("keep");
+      expect((await getAuthEntryAsync("s", URL_))?.tokens?.accessToken).toBe("keep");
       expect(asyncCalls.length).toBe(before); // still served from the cache
     });
 
@@ -835,13 +858,13 @@ else{if(i.operation==='write')s[i.account]=i.payload;else delete s[i.account];fs
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, JSON.stringify({ tokens: { accessToken: "legacy" }, serverUrl: URL_ }));
       const hold = gate("set");
-      const read = getAuthEntryAsync("s");
+      const read = getAuthEntryAsync("s", URL_);
       await hold.started;
       saveAuthEntry("s", { tokens: { accessToken: "sync" } }, URL_); // out-of-queue writer: bumps generation, publishes cache
       hold.release();
       await read;
       const before = asyncCalls.length;
-      await getAuthEntryAsync("s");
+      await getAuthEntryAsync("s", URL_);
       expect(asyncCalls.length).toBeGreaterThan(before); // cache was evicted, so this read hit the store
     });
 

@@ -6,8 +6,10 @@
  *
  * Persistent OAuth entries are stored in the operating system credential store
  * unless the externally keyed encrypted-file backend is explicitly selected.
- * The default backend imports and removes legacy plaintext entries from
- * $MCP_OAUTH_DIR or <Pi agent dir>/mcp-oauth.
+ * Entries are keyed by server name AND exact server URL (account
+ * `v2-sha256-<sha256(JSON([name, url]))>`); the legacy name-only account is never
+ * touched. The default backend imports and removes legacy plaintext entries from
+ * $MCP_OAUTH_DIR or <Pi agent dir>/mcp-oauth only when they record the same URL.
  */
 export type OAuthAuthority = () => void;
 /** Capture immutable process-local authority for one server's OAuth lifecycle. */
@@ -120,9 +122,9 @@ export declare function getAuthBaseDir(options?: AuthStorageOptions): string;
  */
 export declare function getAuthEntryFilePath(serverName: string, options?: AuthStorageOptions): string;
 /**
- * Get auth entry for a server.
+ * Get the auth entry stored for this (server name, exact server URL) pair.
  */
-export declare function getAuthEntry(serverName: string, options?: AuthStorageOptions): AuthEntry | undefined;
+export declare function getAuthEntry(serverName: string, serverUrl: string, options?: AuthStorageOptions): AuthEntry | undefined;
 /**
  * Get auth entry and validate it's for the correct URL.
  * Returns undefined if URL has changed (credentials are invalid).
@@ -137,8 +139,8 @@ export declare function inspectAuthForUrl(serverName: string, serverUrl: string,
 /**
  * Save auth entry for a server.
  */
-export declare function saveAuthEntry(serverName: string, entry: AuthEntry, serverUrl?: string, options?: AuthStorageOptions): void;
-export declare function removeAuthEntry(serverName: string, options?: AuthStorageOptions): void;
+export declare function saveAuthEntry(serverName: string, entry: AuthEntry, serverUrl: string, options?: AuthStorageOptions): void;
+export declare function removeAuthEntry(serverName: string, serverUrl: string, options?: AuthStorageOptions): void;
 /**
  * Forget a cached entry so the next ordinary read reloads secure storage.
  */
@@ -146,52 +148,52 @@ export declare function invalidateAuthEntryCache(serverName: string): void;
 /**
  * Update tokens for a server.
  */
-export declare function updateTokens(serverName: string, tokens: StoredTokens, serverUrl?: string, options?: AuthStorageOptions): void;
+export declare function updateTokens(serverName: string, tokens: StoredTokens, serverUrl: string, options?: AuthStorageOptions): void;
 /**
  * Update client info for a server.
  */
-export declare function updateClientInfo(serverName: string, clientInfo: StoredClientInfo, serverUrl?: string, options?: AuthStorageOptions): void;
+export declare function updateClientInfo(serverName: string, clientInfo: StoredClientInfo, serverUrl: string, options?: AuthStorageOptions): void;
 /**
  * Update code verifier for a server.
  */
-export declare function updateCodeVerifier(serverName: string, codeVerifier: string, serverUrl?: string, options?: AuthStorageOptions): void;
+export declare function updateCodeVerifier(serverName: string, codeVerifier: string, serverUrl: string, options?: AuthStorageOptions): void;
 /**
  * Clear code verifier for a server.
  */
-export declare function clearCodeVerifier(serverName: string, options?: AuthStorageOptions): void;
+export declare function clearCodeVerifier(serverName: string, serverUrl: string, options?: AuthStorageOptions): void;
 /**
  * Update OAuth state for a server.
  */
-export declare function updateOAuthState(serverName: string, state: string, serverUrl?: string, options?: AuthStorageOptions): void;
+export declare function updateOAuthState(serverName: string, state: string, serverUrl: string, options?: AuthStorageOptions): void;
 /**
  * Get OAuth state for a server.
  */
-export declare function getOAuthState(serverName: string, options?: AuthStorageOptions): string | undefined;
+export declare function getOAuthState(serverName: string, serverUrl: string, options?: AuthStorageOptions): string | undefined;
 /**
  * Clear OAuth state for a server.
  */
-export declare function clearOAuthState(serverName: string, options?: AuthStorageOptions): void;
+export declare function clearOAuthState(serverName: string, serverUrl: string, options?: AuthStorageOptions): void;
 /**
  * Check if stored tokens are expired.
  * Returns null if no tokens exist, false if no expiry or not expired, true if expired.
  */
-export declare function isTokenExpired(serverName: string, options?: AuthStorageOptions): boolean | null;
+export declare function isTokenExpired(serverName: string, serverUrl: string, options?: AuthStorageOptions): boolean | null;
 /**
  * Check if a server has stored tokens.
  */
-export declare function hasStoredTokens(serverName: string, options?: AuthStorageOptions): boolean;
+export declare function hasStoredTokens(serverName: string, serverUrl: string, options?: AuthStorageOptions): boolean;
 /**
  * Clear all credentials for a server.
  */
-export declare function clearAllCredentials(serverName: string, options?: AuthStorageOptions): void;
+export declare function clearAllCredentials(serverName: string, serverUrl: string, options?: AuthStorageOptions): void;
 /**
  * Clear only client info for a server.
  */
-export declare function clearClientInfo(serverName: string, options?: AuthStorageOptions): void;
+export declare function clearClientInfo(serverName: string, serverUrl: string, options?: AuthStorageOptions): void;
 /**
  * Clear only tokens for a server.
  */
-export declare function clearTokens(serverName: string, options?: AuthStorageOptions): void;
+export declare function clearTokens(serverName: string, serverUrl: string, options?: AuthStorageOptions): void;
 /** Cancellation/authority context for one credential operation. */
 export interface AsyncAuthGuard {
     signal?: AbortSignal | undefined;
@@ -209,7 +211,7 @@ export declare function hasPendingOAuthCredentialJobs(serverName: string): boole
  * behind it. `migrateLegacy: false` is a fresh, status-only read: it bypasses and
  * never publishes to the cache and never migrates or deletes legacy entries.
  */
-export declare function getAuthEntryAsync(serverName: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard, behavior?: {
+export declare function getAuthEntryAsync(serverName: string, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard, behavior?: {
     migrateLegacy?: boolean;
 }): Promise<AuthEntry | undefined>;
 /** Async twin of getAuthForUrl (URL-checked read). */
@@ -217,9 +219,11 @@ export declare function getAuthForUrlAsync(serverName: string, serverUrl: string
 /** Async twin of inspectAuthForUrl: fresh, status-only, never migrates, deletes legacy files or publishes to the cache. */
 export declare function inspectAuthForUrlAsync(serverName: string, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<OAuthCredentialStatus>;
 /** Async getOAuthState. */
-export declare function getOAuthStateAsync(serverName: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<string | undefined>;
+export declare function getOAuthStateAsync(serverName: string, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard, behavior?: {
+    migrateLegacy?: boolean;
+}): Promise<string | undefined>;
 /** Async twin of saveAuthEntry: replaces the whole entry as one job (no read). */
-export declare function saveAuthEntryAsync(serverName: string, entry: AuthEntry, serverUrl?: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
+export declare function saveAuthEntryAsync(serverName: string, entry: AuthEntry, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
 /**
  * Check-and-save as ONE job: saves `entry` only if no credentials for `serverUrl`
  * exist when the job runs. Returns false (nothing written) when they do.
@@ -227,13 +231,13 @@ export declare function saveAuthEntryAsync(serverName: string, entry: AuthEntry,
  */
 export declare function saveAuthEntryIfAbsentAsync(serverName: string, entry: AuthEntry, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<boolean>;
 /** Async twin of updateTokens (read-modify-write inside one job). */
-export declare function updateTokensAsync(serverName: string, tokens: StoredTokens, serverUrl?: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
+export declare function updateTokensAsync(serverName: string, tokens: StoredTokens, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
 /** Async twin of updateClientInfo (read-modify-write inside one job). */
-export declare function updateClientInfoAsync(serverName: string, clientInfo: StoredClientInfo, serverUrl?: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
+export declare function updateClientInfoAsync(serverName: string, clientInfo: StoredClientInfo, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
 /** Conditional clear of the persisted OAuth state: only when it still equals `expected`, decided inside the job. */
-export declare function clearOAuthStateIfAsync(serverName: string, expected: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
+export declare function clearOAuthStateIfAsync(serverName: string, serverUrl: string, expected: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
 /** Async twin of clearCodeVerifier. */
-export declare function clearCodeVerifierAsync(serverName: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
+export declare function clearCodeVerifierAsync(serverName: string, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
 /**
  * Conditional issuer backfill for tokens. Inside the job: re-validate the URL,
  * the observed access-token identity and (via `canBind`) the issuer bindings;
@@ -259,6 +263,6 @@ export declare function ensureConfiguredClientAsync(serverName: string, serverUr
  * The legacy plaintext file is removed first so a partial failure can never
  * resurrect removed credentials through legacy migration.
  */
-export declare function removeAuthEntryAsync(serverName: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
-export declare function clearAllCredentialsAsync(serverName: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
+export declare function removeAuthEntryAsync(serverName: string, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
+export declare function clearAllCredentialsAsync(serverName: string, serverUrl: string, options?: AuthStorageOptions, guard?: AsyncAuthGuard): Promise<void>;
 export {};
