@@ -58,7 +58,7 @@ export interface McpStatusSnapshot {
   readonly disabledCount: number;
 }
 
-export type ProjectServerBlockReason = "untrusted" | "approval-required" | "denied";
+export type ProjectServerBlockReason = "untrusted";
 
 export interface ProjectServerBlock {
   reason: ProjectServerBlockReason;
@@ -602,8 +602,6 @@ export interface McpToolApprovalRequest {
 export type { JevAnswer, JevErrorCode, JevEvaluateInput, JevEvaluationData, JevEvaluationEnvelope, JevJson, JevQuestion } from "./jev-contracts.ts";
 
 export interface McpSettings {
-  /** Admission policy for unapproved project-local MCP servers. Only user-global config may set this. */
-  projectServers?: "ask" | "allow";
   toolPrefix?: ToolPrefix;
   /** Show the plug prefix in MCP status and connection text (default: true). Set to false to disable it. */
   showStatusIcon?: boolean;

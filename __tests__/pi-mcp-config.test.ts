@@ -265,7 +265,7 @@ describe("Pi mcp.json config sources", () => {
     ]);
   });
 
-  it("puts .pi/mcp.json servers through project trust and approval", async () => {
+  it("puts .pi/mcp.json servers through project trust", async () => {
     writeJson(piGlobal, { mcpServers: { global: { command: "global" } } });
     writeJson(piProject, { mcpServers: { project: { command: "project" } } });
     const { loadMcpConfigWithSources } = await loadConfigModule();

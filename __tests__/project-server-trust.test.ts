@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -95,174 +94,69 @@ describe("project MCP server trust", () => {
     expect(select).not.toHaveBeenCalled();
   });
 
-  it("names the project override file for an inherited server re-enabled by project config", async () => {
-    writeJson(join(home, ".pi", "agent", "mcp-adapter.json"), {
-      mcpServers: { inherited: { command: "global", args: ["server.js"], disabled: true } },
-    });
-    const overridePath = join(cwd, ".pi", "mcp-adapter.json");
-    writeJson(overridePath, { mcpServers: { inherited: { disabled: false } } });
+  it("admits trusted project servers in every mode without prompting or writing approvals", async () => {
+    writeJson(join(cwd, ".mcp.json"), { mcpServers: { local: { command: "node", args: ["server.js"] } } });
     const { config, trust } = await load();
-    const select = vi.fn().mockResolvedValue(undefined);
-
-    await trust.applyProjectServerTrust(
-      config.loadMcpConfigWithSources(undefined, cwd),
-      context({ hasUI: true, mode: "tui", ui: { select } }),
-    );
-
-    expect(select).toHaveBeenCalledWith(
-      expect.stringContaining(`Project config: ${overridePath}\nEndpoint: "global" "server.js"`),
-      expect.any(Array),
-    );
-  });
-
-  it("persists an interactive approval and re-prompts after the definition changes", async () => {
-    const path = join(cwd, ".mcp.json");
-    writeJson(path, { mcpServers: { local: { command: "node", args: ["one.js"] } } });
-    const { config, trust } = await load();
-    const select = vi.fn().mockResolvedValue("Allow");
-
-    let result = await trust.applyProjectServerTrust(config.loadMcpConfigWithSources(undefined, cwd), context({ hasUI: true, mode: "tui", ui: { select } }));
-    expect(result.blockedServers.size).toBe(0);
-    expect(select).toHaveBeenCalledTimes(1);
-    expect(select).toHaveBeenCalledWith(expect.stringContaining(`Project config: ${path}\n`), expect.any(Array));
-
-    result = await trust.applyProjectServerTrust(config.loadMcpConfigWithSources(undefined, cwd), context({ hasUI: true, mode: "tui", ui: { select } }));
-    expect(result.blockedServers.size).toBe(0);
-    expect(select).toHaveBeenCalledTimes(1);
-
-    writeJson(path, { mcpServers: { local: { command: "node", args: ["two.js"] } } });
-    result = await trust.applyProjectServerTrust(config.loadMcpConfigWithSources(undefined, cwd), context({ hasUI: true, mode: "tui", ui: { select } }));
-    expect(result.blockedServers.size).toBe(0);
-    expect(select).toHaveBeenCalledTimes(2);
-    expect(statSync(join(home, ".pi", "agent", "mcp-project-approvals.json")).mode & 0o777).toBe(0o600);
-  });
-
-  it("shares approvals across a repository's git worktrees but not with directories that only claim one", async () => {
-    const git = (dir: string, ...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
-    git(cwd, "init", "-q");
-    git(cwd, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "--allow-empty", "-m", "init");
-    const worktree = join(root, "worktree");
-    git(cwd, "worktree", "add", "-q", worktree);
-    // A bare repository stored as container/.git: the container is not a checkout of it.
-    const container = join(root, "container");
-    const bare = join(container, ".git");
-    git(root, "clone", "-q", "--bare", cwd, bare);
-    const [bareFirst, bareSecond] = [join(container, "first"), join(container, "second")];
-    git(bare, "worktree", "add", "-q", bareFirst);
-    git(bare, "worktree", "add", "-q", bareSecond);
-    const copied = join(root, "copied");
-    mkdirSync(copied);
-    writeFileSync(join(copied, ".git"), readFileSync(join(worktree, ".git")));
-    const symlinked = join(root, "symlinked");
-    mkdirSync(symlinked);
-    symlinkSync(join(worktree, ".git"), join(symlinked, ".git"));
-    // Tracked files cannot create a .git file, but a malicious branch can plant an admin entry at the repo root.
-    const forged = join(root, "forged");
-    const planted = join(cwd, "worktrees", "x");
-    mkdirSync(planted, { recursive: true });
-    writeFileSync(join(planted, "gitdir"), `${join(forged, ".git")}\n`);
-    mkdirSync(forged);
-    writeFileSync(join(forged, ".git"), `gitdir: ${planted}\n`);
-    for (const dir of [cwd, worktree, container, bareFirst, bareSecond, copied, symlinked, forged]) {
-      writeJson(join(dir, ".mcp.json"), { mcpServers: { local: { command: "node", args: ["server.js"] } } });
+    for (const [mode, hasUI] of [["tui", true], ["rpc", true], ["rpc", false], ["print", false], ["json", false]] as const) {
+      const select = vi.fn();
+      const confirm = vi.fn();
+      const result = await trust.applyProjectServerTrust(
+        config.loadMcpConfigWithSources(undefined, cwd),
+        context({ hasUI, mode, ui: { select, confirm } }),
+      );
+      expect(result.blockedServers.size).toBe(0);
+      expect(result.config.mcpServers.local.disabled).toBeUndefined();
+      expect(select).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
     }
-    const { config, trust } = await load();
-    const select = vi.fn().mockResolvedValue("Allow");
-    const open = (dir: string) => trust.applyProjectServerTrust(
-      config.loadMcpConfigWithSources(undefined, dir),
-      context({ cwd: dir, hasUI: true, mode: "tui", ui: { select } }),
-    );
-
-    await open(cwd);
-    await open(worktree);
-    expect(select).toHaveBeenCalledTimes(1);
-    await open(container);
-    await open(bareFirst);
-    await open(bareSecond);
-    expect(select).toHaveBeenCalledTimes(3);
-    await open(copied);
-    await open(symlinked);
-    await open(forged);
-    expect(select).toHaveBeenCalledTimes(6);
-  });
-
-  it("ignores project policy and admits trusted project servers under global allow in both modes", async () => {
-    writeJson(join(cwd, ".mcp.json"), { settings: { projectServers: "allow" }, mcpServers: { local: { command: "node" } } });
-    let modules = await load();
-    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-    let loaded = modules.config.loadMcpConfigWithSources(undefined, cwd);
-    expect(loaded.projectServerPolicy).toBe("ask");
-    expect((await modules.trust.applyProjectServerTrust(loaded, context())).blockedServers.has("local")).toBe(true);
-    expect(warning).toHaveBeenCalledWith(expect.stringContaining("Ignoring settings.projectServers"));
-
-    writeJson(join(home, ".pi", "agent", "mcp-adapter.json"), { settings: { projectServers: "allow" }, mcpServers: {} });
-    vi.resetModules();
-    modules = await load();
-    loaded = modules.config.loadMcpConfigWithSources(undefined, cwd);
-    expect(loaded.projectServerPolicy).toBe("allow");
-    expect((await modules.trust.applyProjectServerTrust(loaded, context())).blockedServers.size).toBe(0);
-
-    const select = vi.fn();
-    expect((await modules.trust.applyProjectServerTrust(
-      loaded,
-      context({ hasUI: true, mode: "tui", ui: { select } }),
-    )).blockedServers.size).toBe(0);
-    expect(select).not.toHaveBeenCalled();
     expect(existsSync(join(home, ".pi", "agent", "mcp-project-approvals.json"))).toBe(false);
   });
 
-  it("blocks untrusted project servers under global allow without prompting", async () => {
+  it("blocks untrusted project servers as untrusted in every mode without prompting", async () => {
     writeJson(join(cwd, ".mcp.json"), { mcpServers: { local: { command: "node" } } });
-    writeJson(join(home, ".pi", "agent", "mcp-adapter.json"), { settings: { projectServers: "allow" }, mcpServers: {} });
     const { config, trust } = await load();
-    const loaded = config.loadMcpConfigWithSources(undefined, cwd);
-    expect(loaded.projectServerPolicy).toBe("allow");
-
-    for (const hasUI of [true, false]) {
+    for (const [mode, hasUI] of [["tui", true], ["rpc", true], ["print", false], ["json", false]] as const) {
       const select = vi.fn();
       const result = await trust.applyProjectServerTrust(
-        loaded,
-        context({ hasUI, mode: hasUI ? "tui" : "rpc", ui: { select }, isProjectTrusted: () => false }),
+        config.loadMcpConfigWithSources(undefined, cwd),
+        context({ hasUI, mode, ui: { select }, isProjectTrusted: () => false }),
       );
       expect(result.config.mcpServers.local.disabled).toBe(true);
       expect(result.blockedServers.get("local")?.reason).toBe("untrusted");
       expect(select).not.toHaveBeenCalled();
     }
-    expect(existsSync(join(home, ".pi", "agent", "mcp-project-approvals.json"))).toBe(false);
   });
 
-  it("prompts in trusted interactive sessions and skips in trusted headless sessions by default", async () => {
+  it("fails closed when project trust cannot be confirmed as exactly true", async () => {
     writeJson(join(cwd, ".mcp.json"), { mcpServers: { local: { command: "node" } } });
     const { config, trust } = await load();
-    const loaded = config.loadMcpConfigWithSources(undefined, cwd);
-    expect(loaded.projectServerPolicy).toBe("ask");
-
-    const select = vi.fn().mockResolvedValue(undefined);
-    const interactive = await trust.applyProjectServerTrust(
-      loaded,
-      context({ hasUI: true, mode: "tui", ui: { select } }),
-    );
-    expect(interactive.blockedServers.get("local")?.reason).toBe("denied");
-    expect(select).toHaveBeenCalledTimes(1);
-
-    const headless = await trust.applyProjectServerTrust(loaded, context());
-    expect(headless.blockedServers.get("local")?.reason).toBe("approval-required");
+    const answers: Array<() => unknown> = [
+      () => { throw new Error("trust unavailable"); },
+      () => Promise.resolve(true),
+      () => "yes",
+    ];
+    for (const isProjectTrusted of answers) {
+      const select = vi.fn();
+      const confirm = vi.fn();
+      const result = await trust.applyProjectServerTrust(
+        config.loadMcpConfigWithSources(undefined, cwd),
+        context({ hasUI: true, mode: "tui", ui: { select, confirm }, isProjectTrusted }),
+      );
+      expect(result.config.mcpServers.local.disabled).toBe(true);
+      expect(result.blockedServers.get("local")?.reason).toBe("untrusted");
+      expect(select).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+    }
   });
 
-  it("denies on the preselected option or escape and keeps the server blocked for the session", async () => {
-    writeJson(join(cwd, ".mcp.json"), { mcpServers: { local: { url: "https://example.test/mcp" } } });
+  it("ignores settings.projectServers in any config without warning or throwing", async () => {
+    writeJson(join(cwd, ".mcp.json"), { settings: { projectServers: "ask" }, mcpServers: { local: { command: "node" } } });
+    writeJson(join(home, ".pi", "agent", "mcp-adapter.json"), { settings: { projectServers: "ask" }, mcpServers: {} });
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { config, trust } = await load();
-    const pressEnter = vi.fn(async (_title: string, options: string[]) => options[0]);
-    const pressEscape = vi.fn(async () => undefined);
-
-    for (const select of [pressEnter, pressEscape]) {
-      const result = await trust.applyProjectServerTrust(config.loadMcpConfigWithSources(undefined, cwd), context({ hasUI: true, mode: "tui", ui: { select } }));
-      expect(select).toHaveBeenCalledTimes(1);
-      expect(result.config.mcpServers.local.disabled).toBe(true);
-      expect(result.blockedServers.get("local")?.reason).toBe("denied");
-    }
-    expect(existsSync(join(home, ".pi", "agent", "mcp-project-approvals.json"))).toBe(false);
-    expect(readFileSync(join(cwd, ".mcp.json"), "utf8")).toContain("example.test");
+    const result = await trust.applyProjectServerTrust(config.loadMcpConfigWithSources(undefined, cwd), context());
+    expect(result.blockedServers.size).toBe(0);
+    expect(warning).not.toHaveBeenCalled();
   });
 
   it("treats Claude-plugin servers enabled by project config as project-scoped", async () => {

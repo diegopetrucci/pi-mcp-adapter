@@ -100,8 +100,8 @@ describe("load-time initialization with project server overrides", () => {
     expect(warnings().filter(message => message.includes("Project servers blocked"))).toEqual([]);
     expect(connected()).not.toContain("equibles");
 
-    // session_start still gates the project-enabled server, and connects it once approved.
-    const select = vi.fn(async () => "Allow");
+    // session_start admits the project-enabled server under project trust alone, with no prompt.
+    const select = vi.fn();
     await pi.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, {
       cwd,
       hasUI: true,
@@ -111,8 +111,7 @@ describe("load-time initialization with project server overrides", () => {
       modelRegistry: {},
       signal: undefined,
     });
-    expect(select).toHaveBeenCalledTimes(1);
-    expect(select.mock.calls[0][0]).toContain("equibles");
+    expect(select).not.toHaveBeenCalled();
     expect(warnings().filter(message => message.includes("blocked by project trust"))).toEqual([]);
     await vi.waitFor(() => expect(connected()).toContain("equibles"));
     expect(unexpectedInitializationFailures()).toEqual([]);

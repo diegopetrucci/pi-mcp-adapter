@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 vi.mock("../server-manager.ts", () => ({
+  isTransientHttpConnectError: () => false,
   McpServerManager: vi.fn().mockImplementation(function (this: any) {
     this.setDefaultRequestTimeoutMs = vi.fn();
     this.setAuthStorageOptions = vi.fn();
@@ -30,12 +31,11 @@ describe("initializeMcp project trust start signal", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("signals trust resolved only after the approval dialog is answered", async () => {
+  it("signals trust resolved without ever prompting for project-server approval", async () => {
     const cwd = join(root, "project");
     mkdirSync(cwd, { recursive: true });
     writeFileSync(join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: { local: { command: "node" } } }));
-    let answer!: (value: string | undefined) => void;
-    const select = vi.fn(() => new Promise<string | undefined>((resolve) => { answer = resolve; }));
+    const select = vi.fn();
     const onProjectTrustResolved = vi.fn();
     const { initializeMcp } = await import("../init.ts");
 
@@ -44,7 +44,7 @@ describe("initializeMcp project trust start signal", () => {
       {
         cwd,
         hasUI: true,
-        mode: "tui",
+        mode: "rpc",
         isProjectTrusted: () => true,
         ui: { select, notify: vi.fn(), setStatus: vi.fn() },
         modelRegistry: {},
@@ -53,11 +53,8 @@ describe("initializeMcp project trust start signal", () => {
       undefined,
       { onProjectTrustResolved },
     );
-    await vi.waitFor(() => expect(select).toHaveBeenCalledTimes(1));
-    expect(onProjectTrustResolved).not.toHaveBeenCalled();
-
-    answer(undefined);
     await initialization;
+    expect(select).not.toHaveBeenCalled();
     expect(onProjectTrustResolved).toHaveBeenCalledTimes(1);
   });
 });

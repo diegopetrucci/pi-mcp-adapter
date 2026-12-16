@@ -234,16 +234,14 @@ describe("production project trust startup surfaces", () => {
     if (options.expectNoFilteredServers) expect(Object.keys(filtered.mcpServers)).toEqual([]);
   }
 
-  function allowProjectServers(): void {
+  function writeGlobalConfig(): void {
     writeJson(join(fixture.home, ".pi", "agent", "mcp-adapter.json"), {
-      settings: { projectServers: "allow" },
       mcpServers: { global: fixture.globalDefinition },
     });
   }
 
-  function configureProjectOnlyApprovedFixture(): void {
+  function configureProjectOnlyFixture(): void {
     writeJson(join(fixture.home, ".pi", "agent", "mcp-adapter.json"), {
-      settings: { projectServers: "allow" },
       mcpServers: {},
     });
     writeJson(join(fixture.home, ".pi", "agent", "mcp-cache.json"), {
@@ -290,32 +288,8 @@ describe("production project trust startup surfaces", () => {
     }
   });
 
-  it("keeps a trusted but headless approval-required project invisible after real trust resolution", async () => {
-    await loadConfigSources();
-    const pi = await install();
-
-    try {
-      expect(pi.tools.has("project_lookup")).toBe(false);
-      expect(pi.commands.has("mcp__project__brief")).toBe(false);
-      await pi.handlers.get("session_start")?.({ type: "session_start" }, context(fixture.cwd, true));
-      await vi.waitFor(() => expect(managerMocks.instances, JSON.stringify({ tools: [...pi.tools.keys()], commands: [...pi.commands.keys()] })).toHaveLength(1));
-      await vi.waitFor(() => expect(pi.api.events.emit).toHaveBeenCalled());
-      expect(statusFor(pi, "project")).toMatchObject({
-        status: "blocked",
-        blockedReason: expect.stringContaining("approval required"),
-      });
-      await vi.waitFor(() => {
-        expect(pi.tools.has("project_lookup")).toBe(false);
-        expect(pi.commands.has("mcp__project__brief")).toBe(false);
-      });
-      expect(managerMocks.connect).not.toHaveBeenCalledWith("project", expect.anything(), expect.anything());
-    } finally {
-      await shutdown(pi);
-    }
-  });
-
-  it("starts the real runtime for an approved project plus global warm cache and publishes tools/prompts without first use", async () => {
-    allowProjectServers();
+  it("starts the real runtime for an trusted project plus global warm cache and publishes tools/prompts without first use", async () => {
+    writeGlobalConfig();
     await loadConfigSources();
     const pi = await install();
 
@@ -336,8 +310,8 @@ describe("production project trust startup surfaces", () => {
     }
   });
 
-  it("starts a genuinely project-only approved warm cache without first use", async () => {
-    configureProjectOnlyApprovedFixture();
+  it("starts a genuinely project-only trusted warm cache without first use", async () => {
+    configureProjectOnlyFixture();
     await loadConfigSources({ expectNoFilteredServers: true });
     const pi = await install();
 
@@ -355,37 +329,19 @@ describe("production project trust startup surfaces", () => {
     }
   });
 
-  it("keeps project surfaces hidden during trusted interactive approval and publishes them after Allow", async () => {
+  it("admits trusted project servers in rpc mode with a UI without ever calling ui.select", async () => {
     await loadConfigSources();
     const pi = await install();
     const sessionContext = context(fixture.cwd, true, true);
-    let releaseApproval!: (answer: string | undefined) => void;
-    const approval = new Promise<string | undefined>(resolve => {
-      releaseApproval = resolve;
-    });
-    sessionContext.ui.select.mockReturnValue(approval);
-    let sessionStart: Promise<unknown> | undefined;
+    sessionContext.mode = "rpc";
 
     try {
-      expect(pi.tools.get("global_lookup")).toMatchObject({ name: "global_lookup", execute: expect.any(Function) });
       expect(pi.tools.has("project_lookup")).toBe(false);
-      expect(pi.commands.has("mcp__project__brief")).toBe(false);
-
-      sessionStart = Promise.resolve(pi.handlers.get("session_start")?.({ type: "session_start" }, sessionContext));
-      await vi.waitFor(() => expect(sessionContext.ui.select).toHaveBeenCalledTimes(1));
-      expect(pi.tools.has("project_lookup")).toBe(false);
-      expect(pi.commands.has("mcp__project__brief")).toBe(false);
-      expect(pi.tools.has("global_lookup")).toBe(true);
-
-      releaseApproval("Allow");
-      await sessionStart;
+      await pi.handlers.get("session_start")?.({ type: "session_start" }, sessionContext);
       await settleSurface(pi, "project_lookup", "mcp__project__brief");
+      expect(sessionContext.ui.select).not.toHaveBeenCalled();
       expect(statusFor(pi, "project")).toMatchObject({ status: "cached", toolCount: 1 });
-      expect(managerMocks.instances).toHaveLength(1);
-      expect(managerMocks.connect).toHaveBeenCalledTimes(0);
     } finally {
-      releaseApproval?.("Allow");
-      if (sessionStart) void sessionStart.catch(() => undefined);
       await shutdown(pi);
     }
   });

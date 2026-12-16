@@ -376,7 +376,7 @@ export const MCP_CONFIG_SOURCE_METADATA = Symbol.for("pi-mcp-adapter/config-sour
 export function loadMcpConfig(overridePath, cwd = process.cwd()) {
     const loaded = loadMcpConfigWithSources(overridePath, cwd);
     Object.defineProperty(loaded.config, MCP_CONFIG_SOURCE_METADATA, {
-        value: { projectServers: loaded.projectServers, projectServerPolicy: loaded.projectServerPolicy },
+        value: { projectServers: loaded.projectServers },
         enumerable: false,
     });
     return loaded.config;
@@ -385,7 +385,6 @@ export function loadMcpConfigWithSources(overridePath, cwd = process.cwd()) {
     const sourceSpecs = getConfigSources(overridePath, cwd);
     const hostConfigDiscovery = getConfiguredHostConfigDiscovery(overridePath, cwd);
     const projectServers = new Map();
-    let projectServerPolicy = "ask";
     let projectAgentPluginSource;
     let projectClaudePluginSource;
     // Host files are a lower-precedence fallback. This ordering means an opt-in
@@ -426,14 +425,6 @@ export function loadMcpConfigWithSources(overridePath, cwd = process.cwd()) {
             // Imports expanded by a project file are project-scoped even when they read home-level files.
             for (const name of Object.keys(expanded.mcpServers))
                 projectServers.set(name, sourceRef);
-            if (expanded.settings?.projectServers !== undefined) {
-                console.warn(`Ignoring settings.projectServers in project config ${source.readPath}; set it in the user-global MCP config instead`);
-                const { projectServers: _ignored, ...settings } = expanded.settings;
-                expanded.settings = settings;
-            }
-        }
-        else if (expanded.settings?.projectServers === "allow" || expanded.settings?.projectServers === "ask") {
-            projectServerPolicy = expanded.settings.projectServers;
         }
         for (const [name, importedSource] of expandedImport.serverSources) {
             if (importedSource.scope === "project")
@@ -442,7 +433,7 @@ export function loadMcpConfigWithSources(overridePath, cwd = process.cwd()) {
         config = mergeConfigs(config, expanded);
     }
     if (isExclusiveConfigMode()) {
-        return { config: stripProjectProviderAuth(resolveConfiguredClaudePluginMcp(config, cwd), projectServers), projectServers, projectServerPolicy };
+        return { config: stripProjectProviderAuth(resolveConfiguredClaudePluginMcp(config, cwd), projectServers), projectServers };
     }
     const packageConfig = loadPackageMcpConfigs(cwd);
     const pluginConfig = loadAgentPluginConfigs(config.settings?.agentPluginPaths, cwd);
@@ -466,7 +457,6 @@ export function loadMcpConfigWithSources(overridePath, cwd = process.cwd()) {
     return {
         config: stripProjectProviderAuth(mergedConfig, projectServers),
         projectServers,
-        projectServerPolicy,
     };
 }
 /** Pi provider tokens go only to servers from user-global config; Pi forbids `auth` in project files too. */

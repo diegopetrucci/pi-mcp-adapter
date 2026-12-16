@@ -59,7 +59,7 @@ export interface McpExtensionState {
   /** Session-only output shapes learned from successful calls to tools without an outputSchema, by tool name.
    * Keyed by the server's config entry so a replaced or reconfigured server starts over. Never persisted. */
   observedOutputs?: WeakMap<ServerDefinition, Map<string, ObservedOutput>>;
-  /** Configured project servers disabled by trust or approval policy for this session. */
+  /** Configured project servers disabled by project trust for this session. */
   blockedProjectServers?: Map<string, ProjectServerBlock>;
   /** mcpScript is registered. Fixed when Pi loads the adapter, so a session's own config cannot change it. */
   scriptTool?: boolean;
