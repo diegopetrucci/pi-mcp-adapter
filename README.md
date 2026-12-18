@@ -6,7 +6,7 @@
 
 > TLH fork note: this fork is maintained for **The Last Harness (tlh)**, where tlh automation bundles and pins it for compatibility. It is not intended as a general standalone distribution target outside that TLH use.
 
-Requires Node.js **22.23.4+ (22.x), 24.22.1+ (24.x), or 26.15.1+ (26.x)**. Other release lines and prereleases are unsupported. HTTP transports, endpoint probes, OAuth, and provider requests fail closed on older runtimes, even if npm ignores `engines`. See [runtime security and custom trust](docs/servers.md#runtime-security-and-custom-trust).
+Requires Node.js **22.23.4+ (22.x), 24.22.1+ (24.x), or 26.15.1+ (26.x)**. Other release lines and prereleases are unsupported. In this source tree, HTTP transports, endpoint probes, OAuth, and provider requests fail closed on older runtimes, even if npm ignores `engines`. See [runtime security and custom trust](docs/servers.md#runtime-security-and-custom-trust).
 
 Use MCP servers with [Pi](https://github.com/badlogic/pi-mono/) without burning your context window.
 
@@ -66,6 +66,8 @@ The [full comparison](https://github.com/nicobailon/pi-mcp-adapter/blob/main/doc
 While the built-in is turned on, Pi may warn at startup and `/reload` that it was not loaded. The adapter does not modify Pi's user or project settings; disable the built-in explicitly in `pi config` when both extensions are installed. If you remove the adapter, turn the built-in back on there ([details](https://github.com/nicobailon/pi-mcp-adapter/blob/main/docs/configuration.md#pis-built-in-mcp)).
 
 ## Install
+
+If you use Node 26, upgrade the host to 26.15.1 or later in the 26.x line and restart Pi before using the adapter. Earlier releases may still accept vulnerable Node versions. The target below is pending publication. Verify the released package enforces the new minimum before relying on its runtime checks.
 
 ```bash
 pi install npm:@diegopetrucci/pi-mcp-adapter@5.5.0
