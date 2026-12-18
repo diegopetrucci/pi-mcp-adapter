@@ -62,7 +62,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "26.12.1"
+          node-version: "26.15.1"
           cache: npm
       - run: npm ci
       - run: npm test -- __tests__/node-runtime.test.ts __tests__/mcp-probe.test.ts __tests__/http-ca.test.ts

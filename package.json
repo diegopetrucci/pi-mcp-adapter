@@ -39,7 +39,7 @@
   "license": "MIT",
   "author": "Nico Bailon",
   "engines": {
-    "node": "^22.23.4 || ^24.22.1 || ^26.12.1"
+    "node": "^22.23.4 || ^24.22.1 || ^26.15.1"
   },
   "bin": {
     "pi-mcp-adapter": "cli.js"

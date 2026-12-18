@@ -25,18 +25,18 @@ afterEach(() => {
   resetTestAuthSecretStore();
 });
 
-describe("October 2026 Node runtime requirement", () => {
-  it.each(["22.23.4", "22.23.5", "22.24.0", "24.22.1", "24.23.0", "26.12.1", "26.13.0"])("accepts supported %s", version => {
+describe("Node security runtime requirement", () => {
+  it.each(["22.23.4", "22.23.5", "22.24.0", "24.22.1", "24.23.0", "26.15.1", "26.16.0"])("accepts supported %s", version => {
     expect(() => assertSupportedNodeRuntime(version)).not.toThrow();
   });
-  it.each(["20.20.0", "22.23.3", "22.22.99", "23.99.0", "24.22.0", "25.12.0", "26.12.0", "27.0.0", "28.0.0", "26.12.1-rc.1", "invalid"])("rejects unsupported %s", version => {
+  it.each(["20.20.0", "22.23.3", "22.22.99", "23.99.0", "24.22.0", "25.12.0", "26.12.1", "26.13.1", "26.15.0", "27.0.0", "28.0.0", "26.15.1-rc.1", "invalid"])("rejects unsupported %s", version => {
     expect(() => assertSupportedNodeRuntime(version)).toThrow(UnsupportedNodeRuntimeError);
   });
 
   it("blocks probes, HTTP/SSE, custom CA, and OAuth before network or secret commands", async () => {
-    running("26.12.0");
+    running("26.15.0");
     const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network"));
-    await expect(probeMcpEndpoint("http://127.0.0.1/mcp")).rejects.toThrow(/26.12.1/);
+    await expect(probeMcpEndpoint("http://127.0.0.1/mcp")).rejects.toThrow(/26\.15\.1/);
     const headers = vi.fn(() => new Headers());
     expect(() => createOAuthFetch("https://example.test/mcp", headers)).toThrow(UnsupportedNodeRuntimeError);
     expect(headers).not.toHaveBeenCalled();
@@ -57,7 +57,7 @@ describe("October 2026 Node runtime requirement", () => {
   });
 
   it("rejects OAuth startup before reserving a callback listener", async () => {
-    running("26.12.0");
+    running("26.15.0");
     expect(isCallbackServerRunning()).toBe(false);
     await expect(startAuth("blocked-start", "https://example.test/mcp")).rejects.toThrow(UnsupportedNodeRuntimeError);
     expect(isCallbackServerRunning()).toBe(false);
@@ -70,7 +70,7 @@ describe("October 2026 Node runtime requirement", () => {
   });
 
   it("preserves stdio connections without the HTTP gate", async () => {
-    running("26.12.0");
+    running("26.15.0");
     const manager = new McpServerManager();
     try {
       const connection = await manager.connect("stdio", {
@@ -84,7 +84,7 @@ describe("October 2026 Node runtime requirement", () => {
   });
 
   it("keeps valid token reads local and surfaces a blocked public OAuth refresh", async () => {
-    running("26.12.0");
+    running("26.15.0");
     const fetch = vi.spyOn(globalThis, "fetch");
     const url = "https://runtime.example.test/mcp";
     await updateMcpOAuthTokensForUrl("runtime", url, { accessToken: "fixture", expiresAt: Date.now() / 1000 + 3600 });
@@ -117,7 +117,7 @@ describe("October 2026 Node runtime requirement", () => {
   it("ships the guard with matching manifest and lockfile requirements", () => {
     const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
     const lock = JSON.parse(readFileSync(new URL("../package-lock.json", import.meta.url), "utf8"));
-    expect(manifest.engines.node).toBe("^22.23.4 || ^24.22.1 || ^26.12.1");
+    expect(manifest.engines.node).toBe("^22.23.4 || ^24.22.1 || ^26.15.1");
     expect(lock.packages[""].engines.node).toBe(manifest.engines.node);
     expect(manifest.files).toContain("node-runtime.ts");
   });
