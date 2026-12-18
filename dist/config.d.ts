@@ -120,7 +120,6 @@ export interface ProjectServerSource {
 export interface LoadedMcpConfig {
     config: McpConfig;
     projectServers: Map<string, ProjectServerSource>;
-    projectServerPolicy: "ask" | "allow";
 }
 export declare const MCP_CONFIG_SOURCE_METADATA: unique symbol;
 export declare function loadMcpConfig(overridePath?: string, cwd?: string): McpConfig;

@@ -636,7 +636,7 @@ describe("cli doctor", () => {
     expect(paths).toEqual([]);
   });
 
-  it("never runs a server from an untrusted project or an unapproved project server", async () => {
+  it("never runs a server from an untrusted project", async () => {
     const marker = join(tmpdir(), `pi-mcp-doctor-ran-${process.pid}-${Date.now()}`);
     const projectServer = { command: process.execPath, args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran")`] };
     const context = setup({ mcpServers: {} }, { mcpServers: { project: projectServer } });
@@ -644,11 +644,6 @@ describe("cli doctor", () => {
     const untrusted = await doctor([], context);
     expect(untrusted.code).toBe(0);
     expect(untrusted.stdout).toContain("project: blocked — blocked by project trust");
-
-    writeJson(join(context.agentDir, "trust.json"), { [context.project]: true });
-    const unapproved = await doctor([], context);
-    expect(unapproved.code).toBe(0);
-    expect(unapproved.stdout).toContain("project: blocked — blocked: project server approval required");
 
     expect(existsSync(marker)).toBe(false);
   });

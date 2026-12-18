@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- TLH fork: removed project MCP server approval. Pi/TLH project trust is now the only gate: trusted projects admit project servers in every mode without a prompt (fixing RPC-mode startup exiting on the old approval dialog), and untrusted projects still block them. The approval store (`mcp-project-approvals.json`) is no longer read or written (existing files are left untouched), and `settings.projectServers` (`"ask"`/`"allow"`) is now ignored.
+
 ## [5.4.0] - 2026-12-15
 
 ### Changed
