@@ -7,9 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.5.0] - 2026-12-18
+
 ### Changed
 
 - TLH fork: removed project MCP server approval. Pi/TLH project trust is now the only gate: trusted projects admit project servers in every mode without a prompt (fixing RPC-mode startup exiting on the old approval dialog), and untrusted projects still block them. The approval store (`mcp-project-approvals.json`) is no longer read or written (existing files are left untouched), and `settings.projectServers` (`"ask"`/`"allow"`) is now ignored.
+
+### TLH fork notes - v5.5.0
+
+- Fork-only minor release shipping [#37](https://github.com/diegopetrucci/pi-mcp-adapter/pull/37) (project MCP server approval removed; Pi/TLH project trust is the only gate); no upstream changes are adopted and the upstream intake history/ledger is unchanged.
+- Minor (not patch) because config/behavior changed: `settings.projectServers` is now ignored and the project approval prompt and `mcp-project-approvals.json` store are gone. Trusted projects now load project servers without a prompt; untrusted projects still block them.
+- Node engine requirement is unchanged from 5.4.0: `^22.23.4 || ^24.22.1 || ^26.12.1`.
+- Install pin for TLH automation: `pi install npm:@diegopetrucci/pi-mcp-adapter@5.5.0`.
+- Tag and publication evidence: pending (to be filled after publication).
 
 ## [5.4.0] - 2026-12-15
 
