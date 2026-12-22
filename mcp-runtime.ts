@@ -842,7 +842,7 @@ export function createMcpRuntime(
 
       const signal = ctx.signal ?? runtimeOwner?.signal ?? new AbortController().signal;
       const authContext = { ...ctx, signal } as ExtensionCommandContext;
-      const result = await authenticateServer(serverName, currentState.config, authContext, signal, currentState.oauthRuntime ?? { signal });
+      const result = await authenticateServer(serverName, currentState.config, authContext, currentState.openBrowser, signal, currentState.oauthRuntime ?? { signal });
       if (result?.ok) await reconnectServer(currentState, authContext, serverName);
     },
 
