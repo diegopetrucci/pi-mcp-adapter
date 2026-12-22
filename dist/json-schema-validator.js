@@ -42,7 +42,8 @@ export function createJsonSchemaValidator() {
             if (dialect.status === "unstamped" || DRAFT_2020_12_SCHEMA_URIS.has(dialect.uri)) {
                 draft2020Validator ??= (() => {
                     const Ajv2020 = Ajv2020Import;
-                    const ajv = new Ajv2020({ strict: false, allErrors: true });
+                    // Ajv diagnostics must not bypass Pi's renderer and overwrite its editor.
+                    const ajv = new Ajv2020({ strict: false, allErrors: true, logger: false });
                     addKnownFormats(ajv);
                     return new AjvJsonSchemaValidator(ajv);
                 })();
@@ -57,6 +58,7 @@ export function createJsonSchemaValidator() {
                     validateFormats: true,
                     validateSchema: false,
                     allErrors: true,
+                    logger: false,
                 });
                 addKnownFormats(ajv);
                 return new AjvJsonSchemaValidator(ajv);

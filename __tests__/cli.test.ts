@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, join, resolve } from "node:path";
@@ -508,7 +508,8 @@ describe("cli System One key helper", () => {
   });
 });
 
-describe("cli doctor", () => {
+// Each test spawns the CLI, which can take seconds under load; match the doctor() child timeout.
+describe("cli doctor", { timeout: 30_000 }, () => {
   const cliPath = resolve("cli.js");
   const fixtureUrl = pathToFileURL(resolve("__tests__/fixtures/tools-only-server.mjs")).href;
   const servers: Server[] = [];
@@ -526,10 +527,10 @@ describe("cli doctor", () => {
     return { home, project, agentDir };
   }
 
-  function doctor(args: string[], { home, project, agentDir }: ReturnType<typeof setup>, env: NodeJS.ProcessEnv = {}) {
+  function doctor(args: string[], { home, project, agentDir }: ReturnType<typeof setup>, env: NodeJS.ProcessEnv = {}, cli = cliPath) {
     const { PI_PACKAGE_DIR: _packageDir, ...inherited } = process.env;
     return new Promise<{ code: number | null; stdout: string; stderr: string }>((done, fail) => {
-      execFile(process.execPath, [cliPath, "doctor", ...args], {
+      execFile(process.execPath, [cli, "doctor", ...args], {
         cwd: project,
         env: { ...inherited, HOME: home, PI_CODING_AGENT_DIR: agentDir, ...env },
         timeout: 30_000,
@@ -564,6 +565,18 @@ describe("cli doctor", () => {
     const old = await doctor([], context, fakePi("0.87.0"));
     expect(old.stdout).not.toContain("fromPi");
     expect(old.stderr).toContain("Pi's own mcp.json files were not checked");
+  });
+
+  it("lists settings OpenCode ignores under an imported server", async () => {
+    const context = setup({ imports: ["opencode"], mcpServers: {} });
+    writeJson(join(context.home, ".config", "opencode", "opencode.json"), {
+      mcp: { calendar: { type: "local", command: [process.execPath, "-e", "process.exit(1)"], env: { KEY: "value" } } },
+    });
+
+    const result = await doctor([], context);
+
+    expect(result.stdout).toContain(`calendar: failed`);
+    expect(result.stdout).toContain(`\n  Ignored OpenCode settings: env (OpenCode reads "environment"; rename it)\n`);
   });
 
   it("exits 1 and explains a refused local server", async () => {
@@ -640,12 +653,136 @@ describe("cli doctor", () => {
     const marker = join(tmpdir(), `pi-mcp-doctor-ran-${process.pid}-${Date.now()}`);
     const projectServer = { command: process.execPath, args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran")`] };
     const context = setup({ mcpServers: {} }, { mcpServers: { project: projectServer } });
+    writeJson(join(context.project, ".pi", "settings.json"), {});
 
     const untrusted = await doctor([], context);
     expect(untrusted.code).toBe(0);
     expect(untrusted.stdout).toContain("project: blocked — blocked by project trust");
 
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it("trusts a project without trust-requiring Pi resources, as a Pi session does", async () => {
+    const projectServer = { command: process.execPath, args: [resolve("__tests__/fixtures/tools-only-server.mjs")] };
+    const context = setup({ mcpServers: {} }, { mcpServers: { project: projectServer } });
+
+    const result = await doctor([], context);
+
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toContain("project: ok, 1 tool");
+  });
+
+  // A copy of the CLI where Pi doesn't resolve, as when the adapter is installed as a Pi package.
+  function cliWithoutPi() {
+    const adapter = mkdtempSync(join(tmpdir(), "pi-mcp-doctor-adapter-"));
+    writeJson(join(adapter, "package.json"), { type: "module" });
+    copyFileSync(cliPath, join(adapter, "cli.js"));
+    symlinkSync(resolve("dist"), join(adapter, "dist"));
+    mkdirSync(join(adapter, "node_modules"));
+    symlinkSync(resolve("node_modules/strip-json-comments"), join(adapter, "node_modules", "strip-json-comments"));
+    return join(adapter, "cli.js");
+  }
+
+  // Requires trust and has no stored decision, so a project server is blocked by project trust.
+  function fakePiCore(core: string) {
+    writeJson(join(core, "package.json"), { name: "@earendil-works/pi-coding-agent", type: "module", exports: { ".": { import: "./dist/index.js" } } });
+    mkdirSync(join(core, "dist"));
+    writeFileSync(join(core, "dist", "index.js"), "export const hasTrustRequiringProjectResources = () => true;\nexport class ProjectTrustStore { get() { return undefined; } }\n");
+  }
+
+  it.skipIf(process.platform === "win32")("reads project trust from the Pi behind PATH when Pi doesn't resolve from the CLI", async () => {
+    const core = mkdtempSync(join(tmpdir(), "pi-mcp-doctor-core-"));
+    fakePiCore(core);
+    writeFileSync(join(core, "dist", "pi"), "#!/bin/sh\necho 1.0.4\n", { mode: 0o755 });
+    const bin = mkdtempSync(join(tmpdir(), "pi-mcp-doctor-bin-"));
+    symlinkSync(join(core, "dist", "pi"), join(bin, "pi"));
+    const context = setup({ mcpServers: {} }, { mcpServers: { project: { command: "unused" } } });
+
+    const result = await doctor([], context, { PATH: `${bin}:${process.env.PATH}` }, cliWithoutPi());
+
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toContain("project: blocked — blocked by project trust");
+  });
+
+  it.skipIf(process.platform === "win32")("reads project trust from a Pi managed install whose launcher is on PATH", async () => {
+    const agent = mkdtempSync(join(tmpdir(), "pi-mcp-doctor-agent-"));
+    mkdirSync(join(agent, "install"));
+    writeFileSync(join(agent, "install", "current-version"), "1.0.4\n");
+    fakePiCore(join(agent, "install", "releases", "1.0.4", "node_modules", "@earendil-works", "pi-coding-agent"));
+    mkdirSync(join(agent, "bin"));
+    writeFileSync(join(agent, "bin", "pi"), "#!/bin/sh\necho 1.0.4\n", { mode: 0o755 });
+    const bin = mkdtempSync(join(tmpdir(), "pi-mcp-doctor-bin-"));
+    symlinkSync(join(agent, "bin", "pi"), join(bin, "pi"));
+    const context = setup({ mcpServers: {} }, { mcpServers: { project: { command: "unused" } } });
+
+    const result = await doctor([], context, { PATH: `${bin}:${process.env.PATH}` }, cliWithoutPi());
+
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toContain("project: blocked — blocked by project trust");
+  });
+
+  it.skipIf(process.platform === "win32")("ignores a Pi package that doesn't own the pi on PATH", async () => {
+    const prefix = mkdtempSync(join(tmpdir(), "pi-mcp-doctor-prefix-"));
+    fakePiCore(join(prefix, "node_modules", "@earendil-works", "pi-coding-agent"));
+    mkdirSync(join(prefix, "bin"));
+    writeFileSync(join(prefix, "bin", "pi"), "#!/bin/sh\necho 1.0.4\n", { mode: 0o755 });
+    const context = setup({ mcpServers: {} }, { mcpServers: { project: { command: "unused" } } });
+
+    const result = await doctor([], context, { PATH: `${join(prefix, "bin")}:${process.env.PATH}` }, cliWithoutPi());
+
+    expect(result.stderr).toContain("Could not read Pi's project trust");
+    expect(result.stdout).toContain("project: blocked — blocked by project trust");
+  });
+
+  it("says whether a server that timed out stalled while connecting or while listing tools", { timeout: 45_000 }, async () => {
+    // Answers initialize, then never answers tools/list.
+    const listStall = `require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, method } = JSON.parse(line);
+      const reply = (body) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...body }) + "\\n");
+      if (method === "server/discover") reply({ error: { code: -32601, message: "not supported" } });
+      if (method === "initialize") reply({ result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "stall", version: "1.0.0" } } });
+    });`;
+    const context = setup({
+      mcpServers: {
+        connectStall: { command: process.execPath, args: ["-e", "process.stdin.resume()"] },
+        listStall: { command: process.execPath, args: ["-e", listStall] },
+      },
+    });
+
+    const result = await doctor([], context);
+
+    expect(result.stdout).toContain("connectStall: failed — did not finish connecting within 15s");
+    expect(result.stdout).toContain("listStall: failed — connected, but did not finish listing its tools, resources and prompts within 15s");
+  });
+
+  it("names the field of an invalid tool list without printing what the server sent", async () => {
+    const url = await listen((request, response) => {
+      let body = "";
+      request.on("data", (chunk) => { body += chunk; });
+      request.on("end", () => {
+        const message = body ? JSON.parse(body) : {};
+        if (request.method !== "POST" || message.id === undefined) {
+          response.writeHead(request.method === "POST" ? 202 : 405).end();
+          return;
+        }
+        const result = message.method === "initialize"
+          ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "bad-list", version: "1.0.0" } }
+          : { tools: [
+            { name: "ok", inputSchema: { type: "object" } },
+            { name: "bad", inputSchema: { type: "object" }, annotations: "annotation-secret-value" },
+            // JSON.parse reads 1e999 as Infinity, which fails validation under a key the server chose.
+            { name: "badKey", inputSchema: { type: "object", properties: { "property-secret-name": "INFINITY" } } },
+          ] };
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }).replace('"INFINITY"', "1e999"));
+      });
+    });
+
+    const result = await doctor([], setup({ mcpServers: { badList: { url } } }));
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain("badList: failed — server sent an invalid tools/list result: tools[1].annotations (expected object), tools[2].inputSchema.properties");
+    expect(result.stdout + result.stderr).not.toMatch(/annotation-secret-value|property-secret-name/);
   });
 
   it("prints JSON without configured header, token, env, or URL query values", async () => {

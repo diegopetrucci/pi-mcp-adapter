@@ -34,9 +34,9 @@ const packageLock = JSON.parse(readFileSync(join(repoRoot, "package-lock.json"),
 };
 
 const hostPeerPackages = {
-  "@earendil-works/pi-ai": { peer: "^0.84.1 || ^0.85.0 || ^0.86.0 || ^0.87.0 || ^0.99.0 || ^1.0.0", dev: "0.99.1" },
-  "@earendil-works/pi-tui": { peer: "*", dev: "0.99.1" },
-  "typebox": { peer: "*", dev: "1.3.3" },
+  "@earendil-works/pi-ai": { peer: "^0.84.1 || ^0.85.0 || ^0.86.0 || ^0.87.0 || ^0.99.0 || ^1.0.0", dev: "0.99.1", optional: true },
+  "@earendil-works/pi-tui": { peer: "*", dev: "0.99.1", optional: false },
+  "typebox": { peer: "*", dev: "1.3.3", optional: false },
 };
 const readme = readFileSync(join(repoRoot, "README.md"), "utf-8");
 const changelog = readFileSync(join(repoRoot, "CHANGELOG.md"), "utf-8");
@@ -246,14 +246,32 @@ describe("package.json dependency policy", () => {
     expect(packageJson.dependencies?.["fs-native-extensions"]).toBeUndefined();
   });
 
-  it("treats Pi host packages as optional peers with exact dev pins", () => {
+  it("declares Pi host packages as peers with exact dev pins", () => {
     const entries = Object.entries(hostPeerPackages);
 
     for (const [name, versions] of entries) {
       expect(packageJson.peerDependencies?.[name]).toBe(versions.peer);
-      expect(packageJson.peerDependenciesMeta?.[name]?.optional).toBe(true);
+      expect(packageJson.peerDependenciesMeta?.[name]?.optional ?? false).toBe(versions.optional);
       expect(packageJson.dependencies?.[name]).toBeUndefined();
       expect(packageJson.devDependencies?.[name]).toBe(versions.dev);
+    }
+  });
+
+  // Hosts that import the package outside Pi's extension loader resolve peers with Node, so a peer
+  // imported at runtime cannot be optional. Type-only peers stay optional to skip their install.
+  it("marks a Pi host peer optional only when shipped source imports it for types alone", () => {
+    const shippedSources = (packageJson.files ?? [])
+      .filter((file) => /\.(?:ts|js|mjs|cjs)$/.test(file))
+      .map((file) => readFileSync(join(repoRoot, file), "utf-8"));
+
+    for (const [name, versions] of Object.entries(hostPeerPackages)) {
+      const specifier = `["']${name}(?:/[^"']*)?["']`;
+      const runtimeImport = new RegExp([
+        `^\\s*(?:import|export)\\s+(?!type\\s)[^;]*?from\\s+${specifier}`,
+        `^\\s*import\\s+${specifier}`,
+        `\\b(?:import|require)\\(\\s*${specifier}\\s*\\)`,
+      ].join("|"), "m");
+      expect(shippedSources.some((source) => runtimeImport.test(source)), name).toBe(!versions.optional);
     }
   });
 

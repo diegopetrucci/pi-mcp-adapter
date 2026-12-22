@@ -105,7 +105,11 @@ export declare function getGenericGlobalConfigPath(): string;
 export declare function getProjectConfigPath(cwd?: string): string;
 export declare function getProjectPiConfigPath(cwd?: string): string;
 export declare function getProjectPiMcpConfigPath(cwd?: string): string;
-export declare function getLegacyMcpMigrationNotices(cwd?: string, overridePath?: string): string[];
+/**
+ * "model" notices are safe for the model-visible mcp status; "ui" notices (OpenCode ignored settings,
+ * dropped url-override credentials) are for the startup notice, /mcp-adapter and doctor only.
+ */
+export declare function getLegacyMcpMigrationNotices(cwd?: string, overridePath?: string, scope?: "all" | "model" | "ui"): string[];
 export declare function getSharedConfigPath(target: SharedConfigTarget, cwd?: string): string;
 export declare function getConfigDiscoveryPaths(overridePath?: string, cwd?: string): ConfigDiscoveryPath[];
 export declare function findAvailableImportConfigs(cwd?: string): DiscoveredImportConfig[];

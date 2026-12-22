@@ -562,9 +562,13 @@ export interface ServerProvenance {
     path: string;
     kind: "user" | "project" | "import";
     importKind?: string;
-    /** Settings from Pi's `mcp.json` that the adapter could not translate for this server. */
+    /** Settings from Pi's `mcp.json` that the adapter could not translate, or that OpenCode ignores in an imported server. */
     ignoredSettings?: string[];
+    /** Set when `ignoredSettings` came from an imported OpenCode server rather than Pi's `mcp.json`. */
+    ignoredSettingsSource?: "opencode";
 }
+/** The line `/mcp-adapter` and `doctor` show for a server's ignored settings. */
+export declare function describeIgnoredSettings(provenance: ServerProvenance | undefined): string | undefined;
 export interface McpAuthResult {
     ok: boolean;
     message?: string;
@@ -654,7 +658,8 @@ export interface McpPanelResult {
 }
 export declare function getServerPrefix(serverName: string, mode: ToolPrefix): string;
 /**
- * Format a tool name with server prefix.
+ * Format a tool name with server prefix. A name over 64 characters is cut and gets a hash of the
+ * full name.
  */
 export declare function formatToolName(toolName: string, serverName: string, prefix: ToolPrefix): string;
 export declare function resolveToolPrefix(definition?: Pick<ServerEntry, "toolPrefix">, globalPrefix?: ToolPrefix): ToolPrefix;
@@ -695,3 +700,5 @@ export type ToolSelectorCandidateContext = Set<string> | ToolSelectorCandidateIn
 export declare function isToolIncluded(toolName: string, serverName: string, prefix: ToolPrefix, includeTools?: unknown, otherCurrentCandidates?: ToolSelectorCandidateContext): boolean;
 export declare function isToolExcluded(toolName: string, serverName: string, prefix: ToolPrefix, excludeTools?: unknown, otherCurrentCandidates?: ToolSelectorCandidateContext): boolean;
 export declare function isToolAllowed(toolName: string, serverName: string, prefix: ToolPrefix, includeTools?: unknown, excludeTools?: unknown, otherCurrentCandidates?: ToolSelectorCandidateContext): boolean;
+/** Valid `action` values of the mcp gateway tool, shared by the tool schema and the unknown-action error. */
+export declare const MCP_GATEWAY_ACTIONS_TEXT = "'ui-messages', 'auth-start', or 'auth-complete'";

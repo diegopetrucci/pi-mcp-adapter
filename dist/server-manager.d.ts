@@ -49,6 +49,7 @@ type UiStreamListener = (serverName: string, notification: ServerStreamResultPat
 type MetadataListChangedListener = (serverName: string, reason: string) => void;
 type ListenStateChangedListener = (serverName: string, state: McpListenState) => void;
 type ResourceUpdatedListener = (serverName: string, uri: string) => void;
+type ConnectionInitializedListener = (serverName: string) => void;
 export type ToolRefreshResult = "updated" | "unchanged" | "superseded" | "refresh-timeout";
 export declare function isTransientHttpConnectError(error: unknown): boolean;
 export declare class McpServerManager {
@@ -63,6 +64,7 @@ export declare class McpServerManager {
     private samplingConfig;
     private metadataListChangedListener;
     private listenStateChangedListener;
+    private connectionInitializedListener;
     private resourceUpdatedListeners;
     private pendingMetadataPublications;
     private elicitationConfig;
@@ -82,6 +84,8 @@ export declare class McpServerManager {
     constructor(defaultCwd?: string | undefined);
     setSamplingConfig(config: ServerSamplingConfig | undefined): void;
     setMetadataListChangedListener(listener: MetadataListChangedListener | undefined): void;
+    /** Called once a connection attempt's initialize handshake succeeds, before tool discovery. */
+    setConnectionInitializedListener(listener: ConnectionInitializedListener | undefined): void;
     setListenStateChangedListener(listener: ListenStateChangedListener | undefined): void;
     publishMetadataChanged(name: string, expectedConnection: ServerConnection, reason: string): boolean;
     setElicitationConfig(config: ServerElicitationConfig | undefined): void;

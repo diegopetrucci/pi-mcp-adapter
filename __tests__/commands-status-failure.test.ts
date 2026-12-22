@@ -53,6 +53,22 @@ describe("MCP status failure reasons", () => {
     expect(output).not.toContain("https://secret.invalid/status");
   });
 
+  it("shows UI-only notices next to migration notices in the human status", async () => {
+    const { showStatus } = await import("../commands.ts");
+    const ui = { notify: vi.fn() };
+    await showStatus({
+      config: { mcpServers: {} },
+      manager: { getConnection: () => undefined },
+      toolMetadata: new Map(),
+      failureTracker: new Map(),
+      migrationNotices: ["move old mcp.json"],
+      uiNotices: ["/o.json: OpenCode ignores these settings"],
+    } as any, { hasUI: true, ui } as any);
+    const output = ui.notify.mock.calls[0][0];
+    expect(output).toContain("⚠ move old mcp.json");
+    expect(output).toContain("⚠ /o.json: OpenCode ignores these settings");
+  });
+
   it("uses known metadata during reconnect filtering", async () => {
     const { reconnectServer } = await import("../commands.ts");
     const connection = {

@@ -102,14 +102,6 @@ export declare function getAuthStatus(serverName: string, serverUrl: string, opt
  */
 export declare function removeAuth(serverName: string, serverUrl: string, options?: AuthenticateOptions): Promise<void>;
 /**
- * Check if OAuth is supported for a server configuration.
- * OAuth is supported for HTTP servers unless explicitly disabled.
- *
- * @param definition - The server definition
- * @returns True if OAuth is supported
- */
-export declare function supportsOAuth(definition: ServerEntry): boolean;
-/**
  * Initialize the OAuth system on startup.
  * OAuth callback binding is lazy and starts from startAuth() only.
  */

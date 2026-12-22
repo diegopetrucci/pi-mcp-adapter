@@ -487,15 +487,17 @@ interface FakeTaskServer {
   polls: Record<string, unknown>[];
   updates: Record<string, unknown>[];
   headersByMethod: Map<string, Record<string, string> | undefined>;
+  callRounds?: number;
 }
 
 /**
  * Fake modern-era client + scripted server speaking the ext-tasks V2 wire
  * shapes through a real RawRequestChannel attached to a connected transport.
  * tools/call answers with a CreateTaskResult and tasks/get walks the given
- * status sequence.
+ * status sequence. `noPollHint` leaves out `pollIntervalMs`, as a server that suggests
+ * no interval does; `callInputRounds` answers that many tools/call with input_required first.
  */
-function fakeModernTaskStack(script: { statuses: Array<Record<string, unknown>> }): {
+function fakeModernTaskStack(script: { statuses: Array<Record<string, unknown>>; noPollHint?: boolean; callInputRounds?: number }): {
   client: Client;
   transport: Transport;
   server: FakeTaskServer;
@@ -506,7 +508,7 @@ function fakeModernTaskStack(script: { statuses: Array<Record<string, unknown>> 
     createdAt: "2026-09-17T00:00:00Z",
     lastUpdatedAt: "2026-09-17T00:00:00Z",
     ttlMs: 60_000,
-    pollIntervalMs: 1,
+    ...(script.noPollHint ? {} : { pollIntervalMs: 1 }),
   };
   let pollIndex = 0;
   const transport = fakeTransport();
@@ -523,7 +525,12 @@ function fakeModernTaskStack(script: { statuses: Array<Record<string, unknown>> 
       });
     };
     if (frame.method === "tools/call") {
-      respond({ resultType: "task", status: "working", ...task });
+      const round = (server.callRounds = (server.callRounds ?? 0) + 1);
+      if (round <= (script.callInputRounds ?? 0)) {
+        respond({ resultType: "input_required", inputRequests: { where: { method: "roots/list", params: {} } }, requestState: `round-${round}` });
+      } else {
+        respond({ resultType: "task", status: "working", ...task });
+      }
     } else if (frame.method === "tasks/get") {
       server.polls.push(frame.params ?? {});
       const status = script.statuses[Math.min(pollIndex, script.statuses.length - 1)]!;
@@ -669,6 +676,53 @@ describe("attachTaskSession", () => {
       });
       expect(server.headersByMethod.get("tasks/update")).toMatchObject({ "Mcp-Name": "task-e2e-1" });
     } finally {
+      await attachment!.session.close();
+    }
+  });
+
+  it("stops a tool call that keeps asking for input after 10 rounds", async () => {
+    const { client, transport, server } = fakeModernTaskStack({
+      statuses: [{ status: "completed", result: { resultType: "complete", content: [], isError: false } }],
+      callInputRounds: 11,
+    });
+    const attachment = await attachTaskSession({
+      client,
+      serverName: "task-server",
+      definition,
+      transport,
+      clientInfo,
+      clientCapabilities: { roots: {} },
+    });
+    try {
+      await expect(callToolViaTaskSession(attachment!.session, { name: "scan", args: {} })).rejects.toThrow(/10 input-required rounds/);
+      expect(server.callRounds).toBe(11);
+    } finally {
+      await attachment!.session.close();
+    }
+  });
+
+  it("checks a task about once a second when the server suggests no poll interval", async () => {
+    vi.useFakeTimers();
+    const { client, transport, server } = fakeModernTaskStack({ statuses: [{ status: "working" }], noPollHint: true });
+    const attachment = await attachTaskSession({
+      client,
+      serverName: "task-server",
+      definition,
+      transport,
+      clientInfo,
+      clientCapabilities,
+    });
+    const controller = new AbortController();
+    try {
+      const pending = callToolViaTaskSession(attachment!.session, { name: "slow_tool", args: {}, signal: controller.signal });
+      pending.catch(() => {});
+      await vi.advanceTimersByTimeAsync(3_500);
+      expect(server.polls.length).toBeGreaterThanOrEqual(3);
+      expect(server.polls.length).toBeLessThanOrEqual(4);
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+    } finally {
+      vi.useRealTimers();
       await attachment!.session.close();
     }
   });

@@ -8,7 +8,7 @@ A normal intake is exactly one upstream **released version tag** (for example `v
 
 Do not intake `upstream/main`, a moving branch, a pull request range, or a coherent feature cluster that has not been released. In particular, do not create a synthetic intake from unreleased commits merely because they look related. A later released tag can adopt those changes when the tag is reviewed as a whole. This released-tag-only boundary prevents accidental adoption of work that upstream has not shipped and keeps ledger rows reproducible.
 
-The current v5.0.0 intake is bounded by upstream tag `v5.0.0` at commit `5783e5eacfe820829b18be5d4de91e5f46e79dbb`; commits after that tag, including `upstream/main`, are outside the intake. The v2.36.0 boundary remains historical evidence and is documented in `docs/tlh-patch-inventory.md`.
+The current v5.0.0 intake is bounded by upstream tag `v5.0.0` at commit `5783e5eacfe820829b18be5d4de91e5f46e79dbb`; commits after that tag, including `upstream/main`, are outside the intake. A later human-approved fix-only intake of released tag `v7.0.1` (commit `0beff98460567cd228ae08d99db5f169a1ad3034`, recorded 2026-12-22) adopted selected fixes only; see the fix-only squash-import subsection in section 2. The v2.36.0 boundary remains historical evidence and is documented in `docs/tlh-patch-inventory.md`.
 
 ## 2. Integration mechanism: explicit merge or squash-import PRs
 
@@ -18,6 +18,15 @@ Each released-tag intake is integrated through one of:
 - a **squash-import PR** that brings in the reviewed released-tag range as one or a small number of fork commits.
 
 The fork's history is **not** kept current by perpetual rebases onto `upstream/main`. Rebase/replay-on-top is rejected because it rewrites fork-only SHAs on every sync, weakens reviewability, and makes the patch history harder to audit.
+
+### Human-approved fix-only squash-import intake
+
+A human may approve an intake that adopts only upstream fixes from a released tag. The released tag is still the boundary (for example `v7.0.1`, reviewed as a whole against the previous intake), and it is integrated by a squash-import PR:
+
+- Adopted fixes are ported or adapted by hand to the fork's structure, preserving every delta in `docs/tlh-patch-inventory.md`; upstream `dist/`, `CHANGELOG.md`, and lockfile hunks are not copied (the fork rebuilds `dist/` and regenerates its own lock).
+- Every unadopted upstream commit (deferred features, fixes that depend on deferred features, surfaces the fork removed, human-skipped changes, tooling) is recorded as a `{ "ref", "reason" }` exception in the ledger row, with `status: "adopted-with-exceptions"`.
+- The upstream tag is **not** merged, so it does not enter the fork DAG. The ledger row, not the DAG, is the record of what was adopted. The next released-tag intake must therefore re-review the deferred commits between the previous intake and this tag against the ledger exceptions instead of assuming they are present.
+- The patch inventory gets a walk section recording the re-verification of each fork delta.
 
 Each intake should produce:
 

@@ -156,6 +156,12 @@ describe("MCP status snapshots", () => {
     expect(executeStatus(state).content[0]?.text).toContain("⚠ move old mcp.json to mcp-adapter.json");
   });
 
+  it("keeps UI-only notices out of proxy status", () => {
+    const state = createState();
+    (state as typeof state & { uiNotices: string[] }).uiNotices = ["/o.json: OpenCode ignores these settings"];
+    expect(executeStatus(state).content[0]?.text).not.toContain("OpenCode ignores");
+  });
+
   it("reports an active listen with unconfirmed catalog freshness", () => {
     const state = createState();
     state.manager.getConnection.mockImplementation((name: string) => name === "connected"

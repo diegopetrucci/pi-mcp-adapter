@@ -1,11 +1,10 @@
 import { readFileSync } from "node:fs";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getPiMcpAuthPath, isPiMcpConfigEnabled } from "./config.ts";
-import { supportsOAuth } from "./mcp-auth-flow.ts";
 import { getAuthStorageOptions, captureOAuthAuthority, hasPendingOAuthCredentialJobs, inspectAuthForUrl, inspectAuthForUrlAsync, OAuthCredentialStoreError, formatOAuthCredentialStoreUnavailable, saveAuthEntry, saveAuthEntryIfAbsentAsync, type AsyncAuthGuard, type AuthEntry, type AuthStorageOptions, type StoredClientInfo } from "./mcp-auth.ts";
 import { loadOnboardingState, markPiSignInImportAsked } from "./onboarding-state.ts";
 import { isServerDisabled, type McpConfig } from "./types.ts";
-import { resolveServerUrl, sanitizeTerminalText } from "./utils.ts";
+import { resolveServerUrl, sanitizeTerminalText, supportsOAuth } from "./utils.ts";
 
 interface PiSignInImport {
   serverName: string;
@@ -130,7 +129,7 @@ async function importPiSignInAsync(candidate: PiSignInImport, authStorageOptions
  * "Sign in again" leaves everything as it is, so the user signs in later with /mcp-auth.
  */
 export async function offerPiSignInImports(
-  ctx: Pick<ExtensionContext, "hasUI" | "ui" | "cwd">,
+  ctx: Pick<ExtensionContext, "hasUI" | "mode" | "ui" | "cwd">,
   config: McpConfig,
   signal?: AbortSignal,
   isCurrent: () => boolean = () => true,
@@ -138,7 +137,8 @@ export async function offerPiSignInImports(
   // The startup owner checks both the session controller and its generation
   // before this helper is invoked. Keep the same fence here because select()
   // can resolve after a successor or shutdown has taken ownership.
-  if (!ctx.hasUI || signal?.aborted || !isCurrent()) return;
+  // RPC sessions also have a UI, but Pi reads RPC input only after session_start, so a dialog here never resolves.
+  if (!ctx.hasUI || ctx.mode !== "tui" || signal?.aborted || !isCurrent()) return;
   const authStorageOptions = getAuthStorageOptions(config.settings?.oauthDir, ctx.cwd, config.settings?.oauthCredentialStore);
   const asked = loadOnboardingState().piSignInImportsAsked ?? [];
   const candidates: PiSignInImport[] = [];

@@ -1,7 +1,7 @@
 import { Check, Errors } from "typebox/value";
 import { Type } from "typebox";
 import type { DirectToolSpec, McpConfig, ToolPrefix, ToolSelectorCandidateIndex } from "./types.ts";
-import { createToolSelectorCandidateIndex, formatToolName, getToolNameCandidates, isServerDisabled, isToolAllowed, resolveToolPrefix, resolveUniqueNameOwnership } from "./types.ts";
+import { MCP_GATEWAY_ACTIONS_TEXT, createToolSelectorCandidateIndex, formatToolName, getToolNameCandidates, isServerDisabled, isToolAllowed, resolveToolPrefix, resolveUniqueNameOwnership } from "./types.ts";
 import type { MetadataCache } from "./metadata-cache.ts";
 import {
   getMissingConfiguredDirectToolServers,
@@ -279,7 +279,7 @@ export const MCP_PROXY_TOOL_PARAMETERS_SCHEMA = Type.Object({
   limit: optionalNumberSchema("Maximum number of search results to return (default: 50)", 1) as never,
   offset: optionalNumberSchema("Number of search results to skip (default: 0)", 0) as never,
   server: Type.Optional(Type.String({ description: "Filter to specific server (also disambiguates tool calls and describe operations)" })),
-  action: Type.Optional(Type.String({ description: "Action: 'ui-messages', 'auth-start', or 'auth-complete'" })),
+  action: Type.Optional(Type.String({ description: `Action: ${MCP_GATEWAY_ACTIONS_TEXT}` })),
 });
 
 export {

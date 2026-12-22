@@ -475,6 +475,7 @@ function describeConnectError(err, definition, url) {
     return err.message;
   }
   let status;
+  let invalid;
   const codes = new Set();
   const pending = [err];
   const seen = new Set();
@@ -485,7 +486,27 @@ function describeConnectError(err, definition, url) {
     if (typeof current.status === "number") status ??= current.status;
     status ??= /\(HTTP (\d{3})\)/.exec(current.message ?? "")?.[1];
     if (typeof current.code === "string" && /^E[A-Z]+$/.test(current.code)) codes.add(current.code);
+    if (current.code === "INVALID_RESULT") invalid ??= current;
     pending.push(current.cause, current.data?.cause, ...(current instanceof AggregateError ? current.errors : []));
+  }
+  if (invalid) {
+    // The SDK's message ends with Zod's issue list as JSON. Print only each issue's path and expected
+    // type: its message and other fields can quote what the server sent. The method comes from this
+    // message, which names the client's own request; `data.method` can be a name the server chose.
+    const [, method, detail] = /^Invalid result for (\S+): (.*)$/s.exec(invalid.message) ?? [];
+    let issues;
+    try {
+      issues = JSON.parse(detail);
+    } catch {}
+    const fields = (Array.isArray(issues) ? issues : []).filter((issue) => Array.isArray(issue?.path)).map((issue) => {
+      // Keys under a schema's `properties` are names the server chose, so the path stops there.
+      const end = issue.path.indexOf("properties") + 1;
+      const keys = end > 0 ? issue.path.slice(0, end) : issue.path;
+      const path = keys.map((key, index) => typeof key === "number" ? `[${key}]` : `${index > 0 ? "." : ""}${key}`).join("");
+      return end === 0 && typeof issue.expected === "string" && /^[a-z]+$/.test(issue.expected) ? `${path} (expected ${issue.expected})` : path;
+    });
+    const shown = fields.length > 3 ? [...fields.slice(0, 3), `${fields.length - 3} more`] : fields;
+    return `server sent an invalid ${method ? `${method} ` : ""}result${shown.length > 0 ? `: ${shown.join(", ")}` : ""}`;
   }
   const parts = [...(status ? [`HTTP ${status}`] : []), ...codes];
   // server-manager appends the probe classification to the original message, keeping it as cause.
@@ -498,22 +519,74 @@ function describeConnectError(err, definition, url) {
   return parts.length > 0 ? parts.join(" — ") : "connection failed";
 }
 
+const PI_CORE_PACKAGE = "@earendil-works/pi-coding-agent";
+
+// Pi is a peer dependency and doesn't resolve when this CLI is installed as a Pi package, so fall
+// back to the Pi install behind the first `pi` on PATH, the binary the doctor runs for `pi --version`.
+async function importPiCore() {
+  try {
+    return await import(PI_CORE_PACKAGE);
+  } catch (err) {
+    const names = process.platform === "win32" ? (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").map((ext) => `pi${ext}`) : ["pi"];
+    const bin = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)
+      .flatMap((dir) => names.map((name) => path.join(dir, name)))
+      .find((file) => {
+        try {
+          fs.accessSync(file, fs.constants.X_OK);
+          return fs.statSync(file).isFile();
+        } catch {
+          return false;
+        }
+      });
+    if (!bin) throw err;
+    const isPiCore = (dir) => {
+      const file = path.join(dir, "package.json");
+      return fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8")).name === PI_CORE_PACKAGE;
+    };
+    let root;
+    if (/\.(cmd|ps1)$/i.test(bin)) {
+      // Windows npm shims sit beside the prefix's node_modules and name the package they launch.
+      const shimmed = path.join(path.dirname(bin), "node_modules", PI_CORE_PACKAGE);
+      if (/node_modules[\\/]@earendil-works[\\/]pi-coding-agent[\\/]/i.test(fs.readFileSync(bin, "utf8")) && isPiCore(shimmed)) root = shimmed;
+    } else {
+      // npm links bin/pi to a file inside Pi's package; only the package that owns that file counts.
+      const real = fs.realpathSync(bin);
+      for (let dir = path.dirname(real); !root; dir = path.dirname(dir)) {
+        if (isPiCore(dir)) root = dir;
+        else if (path.dirname(dir) === dir) break;
+      }
+      // Pi's own installer makes bin/pi a shell launcher in the agent dir that runs the release
+      // named by install/current-version, so look where that launcher looks.
+      const current = path.join(path.dirname(path.dirname(real)), "install", "current-version");
+      if (!root && fs.existsSync(current)) {
+        const managed = path.join(path.dirname(current), "releases", fs.readFileSync(current, "utf8").trim(), "node_modules", PI_CORE_PACKAGE);
+        if (isPiCore(managed)) root = managed;
+      }
+    }
+    if (!root) throw err;
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+    const target = pkg.exports?.["."];
+    const entry = typeof target === "string" ? target : target?.import ?? pkg.main;
+    return import(pathToFileURL(path.join(root, entry)).href);
+  }
+}
+
 async function runDoctor(argv, log, error) {
   const json = argv[0] === "--json";
   if (argv.length > (json ? 1 : 0)) {
     error("Usage: pi-mcp-adapter doctor [--json]");
     return 1;
   }
-  let config, trust, manager, auth, authFlow, utils, agentDir;
+  let config, trust, manager, auth, utils, agentDir, types;
   try {
-    [config, trust, manager, auth, authFlow, utils, agentDir] = await Promise.all([
+    [config, trust, manager, auth, utils, agentDir, types] = await Promise.all([
       import("./dist/config.js"),
       import("./dist/project-server-trust.js"),
       import("./dist/server-manager.js"),
       import("./dist/mcp-auth.js"),
-      import("./dist/mcp-auth-flow.js"),
       import("./dist/utils.js"),
       import("./dist/agent-dir.js"),
+      import("./dist/types.js"),
     ]);
   } catch (err) {
     error("Unable to load doctor command modules.");
@@ -531,12 +604,17 @@ async function runDoctor(argv, log, error) {
     error("Pi 0.99 or later wasn't found on PATH, so Pi's own mcp.json files were not checked.");
   }
   const loaded = config.loadMcpConfigWithSources(undefined, cwd);
+  const provenance = config.getServerProvenance(undefined, cwd);
   let projectTrusted = false;
   if (loaded.projectServers.size > 0) {
     try {
-      // Pi is a peer dependency and may not resolve from where this CLI is installed.
-      const { ProjectTrustStore } = await import("@earendil-works/pi-coding-agent");
-      projectTrusted = new ProjectTrustStore(agentDir.getAgentDir()).get(cwd) === true;
+      const pi = await importPiCore();
+      // Past this check Pi first runs project_trust extension handlers, which doctor can't, so only a stored "trusted" decision counts.
+      if (typeof pi.hasTrustRequiringProjectResources === "function" && !pi.hasTrustRequiringProjectResources(cwd)) {
+        projectTrusted = true;
+      } else {
+        projectTrusted = new pi.ProjectTrustStore(agentDir.getAgentDir()).get(cwd) === true;
+      }
     } catch (err) {
       error(`Could not read Pi's project trust, so project servers are treated as untrusted: ${utils.formatTerminalError(err)}`);
     }
@@ -550,6 +628,8 @@ async function runDoctor(argv, log, error) {
   const serverManager = new manager.McpServerManager(cwd);
   serverManager.setDefaultRequestTimeoutMs(effective.settings?.requestTimeoutMs);
   serverManager.setAuthStorageOptions(authOptions);
+  const initialized = new Set();
+  serverManager.setConnectionInitializedListener((name) => initialized.add(name));
 
   const check = async (name, definition, signal) => {
     const block = blockedServers.get(name);
@@ -570,7 +650,7 @@ async function runDoctor(argv, log, error) {
         return { state: "failed", message: missing.length > 0 ? `URL uses unset environment variables: ${missing.join(", ")}` : "URL is invalid" };
       }
       // Report a missing sign-in from stored credentials instead of starting OAuth.
-      if (authFlow.supportsOAuth(definition)) {
+      if (utils.supportsOAuth(definition)) {
         const stored = auth.inspectAuthForUrl(name, url, authOptions);
         if (stored.status === "unavailable") return { state: "failed", message: stored.message };
         // A record without tokens is an unfinished sign-in.
@@ -598,7 +678,8 @@ async function runDoctor(argv, log, error) {
     const timedOut = new Promise((resolve) => {
       timer = setTimeout(() => {
         controller.abort();
-        resolve({ state: "failed", message: `no response within ${DOCTOR_CONNECT_TIMEOUT_MS / 1000}s` });
+        const step = initialized.has(name) ? "connected, but did not finish listing its tools, resources and prompts" : "did not finish connecting";
+        resolve({ state: "failed", message: `${step} within ${DOCTOR_CONNECT_TIMEOUT_MS / 1000}s` });
       }, DOCTOR_CONNECT_TIMEOUT_MS);
     });
     const result = await Promise.race([
@@ -606,11 +687,13 @@ async function runDoctor(argv, log, error) {
       timedOut,
     ]);
     clearTimeout(timer);
+    const ignoredSettings = types.describeIgnoredSettings(provenance.get(name));
     return {
       name,
       state: result.state,
       tools: result.tools ?? null,
       message: result.message ? utils.sanitizeTerminalText(redactDoctorMessage(result.message, definition, utils)) : null,
+      ...(ignoredSettings ? { ignoredSettings: utils.sanitizeTerminalText(ignoredSettings) } : {}),
     };
   }));
 
@@ -624,6 +707,7 @@ async function runDoctor(argv, log, error) {
       for (const result of results) {
         const tools = result.tools === null ? "" : `, ${result.tools} tool${result.tools === 1 ? "" : "s"}`;
         log(`${utils.sanitizeTerminalText(result.name)}: ${result.state}${tools}${result.message ? ` — ${result.message}` : ""}`);
+        if (result.ignoredSettings) log(`  ${result.ignoredSettings}`);
       }
     }
   } finally {
