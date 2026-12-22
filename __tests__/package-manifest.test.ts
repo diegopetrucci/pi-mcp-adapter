@@ -47,10 +47,10 @@ describe("TLH package identity and release evidence", () => {
     const exactInstall = `pi install npm:${packageJson.name}@${packageJson.version}`;
 
     expect(packageJson.name).toBe("@diegopetrucci/pi-mcp-adapter");
-    expect(packageJson.version).toBe("5.5.0");
+    expect(packageJson.version).toBe("5.6.0");
     expect(packageJson.publishConfig).toMatchObject({ access: "public" });
     expect(readme).toContain(exactInstall);
-    expect(readme.match(/pi install npm:@diegopetrucci\/pi-mcp-adapter@5\.5\.0/g)).toHaveLength(1);
+    expect(readme.match(/pi install npm:@diegopetrucci\/pi-mcp-adapter@5\.6\.0/g)).toHaveLength(1);
     expect(readme).toContain("The adapter does not modify Pi's user or project settings");
     expect(readme).not.toContain("turns Pi's built-in MCP off in Pi's settings");
   });
@@ -78,6 +78,8 @@ describe("TLH package identity and release evidence", () => {
     expect(changelog).toContain("pi install npm:@diegopetrucci/pi-mcp-adapter@5.4.0");
     expect(changelog).toContain("## [5.5.0] - 2026-12-18");
     expect(changelog).toContain("pi install npm:@diegopetrucci/pi-mcp-adapter@5.5.0");
+    expect(changelog).toContain("## [5.6.0] - 2026-12-22");
+    expect(changelog).toContain("pi install npm:@diegopetrucci/pi-mcp-adapter@5.6.0");
     expect(changelog).toContain("The adapter does not modify Pi's user or project settings");
     expect(changelog).toContain("docs/UPSTREAM-SYNC.md");
   });
