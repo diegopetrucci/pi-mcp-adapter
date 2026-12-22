@@ -151,6 +151,7 @@ describe("remaining OAuth credential writers go through the queue", () => {
     const config = { mcpServers: { s: { url: URL_, auth: "oauth" } } } as any;
     const ctx = (onSelect: () => void = () => {}) => ({
       hasUI: true,
+      mode: "tui",
       cwd: dir,
       ui: { select: async () => { onSelect(); return "Import sign-in"; }, notify: () => {} },
     }) as any;

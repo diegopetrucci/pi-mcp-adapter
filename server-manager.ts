@@ -46,7 +46,7 @@ import { RESOURCE_MIME_TYPE } from "./ui-app-bridge-helpers.ts";
 import { isMcpUiEnabled } from "./ui-viewer-preference.ts";
 import { isBuiltInAgentPlugin } from "./agent-plugin-provenance.ts";
 import { McpOAuthProvider } from "./mcp-oauth-provider.ts";
-import { explainRegistrationRejection, extractOAuthConfig, supportsOAuth, type McpOAuthRuntime } from "./mcp-auth-flow.ts";
+import { explainRegistrationRejection, extractOAuthConfig, type McpOAuthRuntime } from "./mcp-auth-flow.ts";
 import {
   captureOAuthAuthority,
   inspectAuthForUrlAsync,
@@ -74,6 +74,7 @@ import {
   resolveCommandSecretsRecord,
   resolveConfigPath,
   resolveServerUrl,
+  supportsOAuth,
 } from "./utils.ts";
 import { abortable, throwIfAborted } from "./abort.ts";
 import { combineAbortSignals } from "./runtime-owner.ts";
@@ -237,6 +238,7 @@ type UiStreamListener = (serverName: string, notification: ServerStreamResultPat
 type MetadataListChangedListener = (serverName: string, reason: string) => void;
 type ListenStateChangedListener = (serverName: string, state: McpListenState) => void;
 type ResourceUpdatedListener = (serverName: string, uri: string) => void;
+type ConnectionInitializedListener = (serverName: string) => void;
 
 export type ToolRefreshResult = "updated" | "unchanged" | "superseded" | "refresh-timeout";
 
@@ -258,6 +260,36 @@ export function isTransientHttpConnectError(error: unknown): boolean {
   return false;
 }
 
+/**
+ * Forward as url+init with the caller's own signal, never as a Request object: undici links a
+ * Request's signal to its source weakly, so once the wrapper Request is garbage-collected an
+ * abort no longer reaches the fetch and long-lived SSE GETs keep their socket (pi never exits).
+ */
+function forwardInit(
+  input: URL | RequestInfo,
+  init: RequestInit | undefined,
+  request: Request,
+  overrides: RequestInit = {},
+): [string, RequestInit] {
+  const signal = init?.signal ?? (input instanceof Request ? input.signal : request.signal);
+  return [request.url, {
+    method: request.method,
+    headers: request.headers,
+    body: request.body,
+    cache: request.cache,
+    credentials: request.credentials,
+    integrity: request.integrity,
+    keepalive: request.keepalive,
+    mode: request.mode,
+    redirect: request.redirect,
+    referrer: request.referrer,
+    referrerPolicy: request.referrerPolicy,
+    signal,
+    ...(request.body ? { duplex: "half" } : {}),
+    ...overrides,
+  } as RequestInit];
+}
+
 /** Wrap a FetchLike so each request re-resolves the bearer token via the resolver. */
 function createBearerCommandFetch(
   resolver: BearerCommandResolver,
@@ -276,8 +308,7 @@ function createBearerCommandFetch(
       // The Headers error quotes the value, so it must not surface.
       throw new TypeError("bearerTokenCommand returned a token that is not a valid header value");
     }
-    // Composed runtime fetches accept Request despite the SDK's narrower type.
-    return innerFetch(new Request(request, { headers }));
+    return innerFetch(...forwardInit(input, init, request, { headers }));
   };
 }
 
@@ -297,7 +328,7 @@ function createProviderTokenFetch(
     : (input: URL | RequestInfo, init?: RequestInit) => globalThis.fetch(input, init);
   return async (input, init) => {
     const request = new Request(input, init);
-    if (new URL(request.url).origin !== origin) return innerFetch(request);
+    if (new URL(request.url).origin !== origin) return innerFetch(...forwardInit(input, init, request));
     const token = await providerToken(provider);
     // Without a token the request is not sent; the 401 marks the server as needing sign-in.
     if (!token) return new Response(null, { status: 401 });
@@ -308,7 +339,7 @@ function createProviderTokenFetch(
       // The Headers error quotes the value, so it must not surface.
       throw new TypeError(`Pi provider "${provider}" returned a token that is not a valid header value`);
     }
-    return innerFetch(new Request(request, { headers, redirect: "error" }));
+    return innerFetch(...forwardInit(input, init, request, { headers, redirect: "error" }));
   };
 }
 
@@ -323,6 +354,7 @@ export class McpServerManager {
   private samplingConfig: ServerSamplingConfig | undefined;
   private metadataListChangedListener: MetadataListChangedListener | undefined;
   private listenStateChangedListener: ListenStateChangedListener | undefined;
+  private connectionInitializedListener: ConnectionInitializedListener | undefined;
   private resourceUpdatedListeners = new Map<string, {
     serverName: string;
     uri: string;
@@ -355,6 +387,11 @@ export class McpServerManager {
 
   setMetadataListChangedListener(listener: MetadataListChangedListener | undefined): void {
     this.metadataListChangedListener = listener;
+  }
+
+  /** Called once a connection attempt's initialize handshake succeeds, before tool discovery. */
+  setConnectionInitializedListener(listener: ConnectionInitializedListener | undefined): void {
+    this.connectionInitializedListener = listener;
   }
 
   setListenStateChangedListener(listener: ListenStateChangedListener | undefined): void {
@@ -525,7 +562,7 @@ export class McpServerManager {
     const generation = this.closeGenerations.get(name) ?? 0;
     const attemptController = new AbortController();
     const attemptSignal = combineAbortSignals(ownedSignal, attemptController.signal);
-    const connectionAttempt = this.createConnection(
+    const promise = this.createConnection(
       name,
       definition,
       attemptSignal,
@@ -534,9 +571,6 @@ export class McpServerManager {
       oauthAuthority,
       attemptController,
     );
-    const promise = definition.url
-      ? connectionAttempt.catch(async error => { throw await this.enrichHttpConnectionError(definition, error); })
-      : connectionAttempt;
     this.connectPromises.set(name, promise);
     if (oauthAuthority) this.connectOAuthAuthorities.set(name, oauthAuthority);
     this.connectAttempts.set(name, attemptController);
@@ -1019,7 +1053,7 @@ export class McpServerManager {
     const generation = this.closeGenerations.get(name) ?? 0;
     const credentialsInvalidated = staleConnection.status === "needs-auth"
       && staleConnection.credentialsInvalidated === true;
-    const candidateAttempt = this.createConnection(
+    const fresh = await this.createConnection(
       name,
       definition,
       signal,
@@ -1028,9 +1062,6 @@ export class McpServerManager {
       oauthAuthority,
       attemptOwner,
     );
-    const fresh = definition.url
-      ? await candidateAttempt.catch(async error => { throw await this.enrichHttpConnectionError(definition, error); })
-      : await candidateAttempt;
 
     // An explicit close or a concurrent replacement supersedes this candidate.
     // Dispose only the candidate we own; never close whichever route is now
@@ -1158,6 +1189,7 @@ export class McpServerManager {
       }
       transport = stdioTransport;
     } else if (definition.url) {
+      // Only a failure before initialize completes says anything about the endpoint, so only it is probed.
       const httpConnection = await this.connectHttpClient(
         definition,
         name,
@@ -1167,7 +1199,7 @@ export class McpServerManager {
         invalidated,
         oauthAuthority,
         attemptOwner,
-      );
+      ).catch(async error => { throw await this.enrichHttpConnectionError(definition, error); });
       client = httpConnection.client;
       transport = httpConnection.transport;
       invalidated = httpConnection.credentialsInvalidated;
@@ -1203,6 +1235,7 @@ export class McpServerManager {
       if (!clientConnected) {
         await this.connectClientWithAbort(client, transport, requestOptions, signal);
       }
+      this.connectionInitializedListener?.(name);
       this.attachAdapterNotificationHandlers(name, client);
 
       const instructions = client.getInstructions?.();

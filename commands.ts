@@ -32,20 +32,16 @@ import {
 } from "./config.ts";
 import { markKeepAliveAfterConnect, notifyToolMetadataUpdated, updateMetadataCache, updateStatusBar, getFailureAgeSeconds, getFailureMessage, clearFailure, recordFailure } from "./init.ts";
 import { isServerInActiveFailureBackoff } from "./failure-backoff.ts";
-import { findServerCacheEntry, loadMetadataCache, reconstructPromptMetadata, tryComputeServerHash } from "./metadata-cache.ts";
+import { findServerCacheEntry, loadMetadataCache, reconstructPromptMetadata, setServerCacheEntry, tryComputeServerHash, type MetadataCache, type ServerCacheEntry } from "./metadata-cache.ts";
 import { buildToolMetadata } from "./tool-metadata.ts";
-import { supportsOAuth, authenticate, removeAuth, type McpOAuthRuntime } from "./mcp-auth-flow.ts";
+import { authenticate, removeAuth, type McpOAuthRuntime } from "./mcp-auth-flow.ts";
 import { getAuthStorageOptions, inspectAuthForUrl } from "./mcp-auth.ts";
 import { inspectBearerTokenForUrl, removeBearerToken } from "./mcp-bearer-store.ts";
 import { loadOnboardingState, markSetupCompleted as persistSetupCompleted, markSharedConfigHintShown } from "./onboarding-state.ts";
 import { findPiSignInImports, importPiSignIn } from "./pi-signin-import.ts";
-import { formatTerminalError, openPath, providerSignInMessage, resolveServerUrl, sanitizeTerminalText } from "./utils.ts";
+import { formatTerminalError, openPath, providerSignInMessage, resolveServerUrl, sanitizeTerminalText, supportsOAuth, terminalHyperlink } from "./utils.ts";
 import { isAbortError } from "./runtime-owner.ts";
 import { describeProjectServerBlock } from "./project-server-trust.ts";
-
-function terminalHyperlink(label: string, url: string): string {
-  return `\u001B]8;;${sanitizeTerminalText(url)}\u001B\\${sanitizeTerminalText(label)}\u001B]8;;\u001B\\`;
-}
 
 /**
  * True when this run mode can display a `ctx.ui.custom()` overlay.
@@ -152,8 +148,9 @@ export async function showStatus(state: McpExtensionState, ctx: ExtensionContext
   if (!ctx.hasUI) return;
 
   const lines: string[] = ["MCP Server Status:", ""];
-  if (state.migrationNotices?.length) {
-    lines.push(...state.migrationNotices.map((notice) => `⚠ ${notice}`), "");
+  const notices = [...state.migrationNotices ?? [], ...state.uiNotices ?? []];
+  if (notices.length) {
+    lines.push(...notices.map((notice) => `⚠ ${notice}`), "");
   }
   if (!state.programmaticConfig) {
     lines.push(
@@ -436,7 +433,7 @@ export async function authenticateServer(
         if (inputSignal.aborted) return undefined;
         return ui.input(
           `Complete ${serverName} OAuth\n\n` +
-            `${terminalHyperlink("Open authorization page", authorizationUrl)}\n${authorizationUrl}\n\n` +
+            `${terminalHyperlink("Open authorization page", authorizationUrl)}\n${terminalHyperlink(authorizationUrl, authorizationUrl)}\n\n` +
             "Approve access, then paste the full callback URL from the browser address bar below.",
           undefined,
           { signal: inputSignal },
@@ -813,6 +810,33 @@ function buildMcpPanelCallbacks(
   };
 }
 
+/**
+ * The persistent cache plus what this session already listed. Private or zero-TTL listings are never
+ * persisted as valid, but this session's own listing still counts for the panel. Entries go through
+ * the per-config variant slots so they never displace another config's cached listing.
+ */
+function withSessionMetadata(
+  cache: MetadataCache | null,
+  config: McpConfig,
+  sessionMetadata: ReadonlyMap<string, ServerCacheEntry> | undefined,
+  cwd: string,
+): MetadataCache | null {
+  if (!sessionMetadata?.size) return cache;
+  const merged: MetadataCache = {
+    version: cache?.version ?? 1,
+    servers: { ...(cache?.servers ?? {}) },
+    ...(cache?.variants ? { variants: { ...cache.variants } } : {}),
+  };
+  for (const [serverName, entry] of sessionMetadata) {
+    const definition = config.mcpServers[serverName];
+    if (!definition || isServerDisabled(definition)) continue;
+    if (entry.configHash !== tryComputeServerHash(definition, cwd)) continue;
+    const { ttlMs: _ttlMs, cacheScope: _cacheScope, ...sessionEntry } = entry;
+    setServerCacheEntry(merged, serverName, { ...sessionEntry, cachedAt: Date.now() });
+  }
+  return merged;
+}
+
 export async function openMcpPanel(
   state: McpExtensionState,
   pi: ExtensionAPI,
@@ -837,7 +861,7 @@ export async function openMcpPanel(
   }
 
   const config = state.config;
-  const cache = loadMetadataCache();
+  const cache = withSessionMetadata(loadMetadataCache(), config, state.sessionMetadata, state.sessionCwd ?? ctx.cwd);
   const configPath = pi.getFlag("mcp-config") as string | undefined ?? configOverridePath;
   const provenanceMap = getServerProvenance(configPath, ctx.cwd);
   const { lines: noticeLines, fingerprint } = buildSharedConfigNoticeLines(configPath, ctx.cwd);

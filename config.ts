@@ -11,7 +11,7 @@ import { loadClaudePluginBundles } from "./claude-plugin-loader.ts";
 import { loadPackageMcpConfigs } from "./package-mcp-loader.ts";
 import { validateJevSettings } from "./jev-settings.ts";
 import { formatServerNamespace, isServerDisabled, type ClaudePluginConfig, type HostConfigDiscovery, type McpConfig, type OAuthConfig, type ServerEntry, type McpSettings, type ImportKind, type ServerProvenance } from "./types.ts";
-import { getMissingEnvVars, parseJsonWithComments, providerAuthUrlError, stripUtf8Bom, toStringRecord } from "./utils.ts";
+import { interpolateEnvVars, parseJsonWithComments, providerAuthUrlError, stripUtf8Bom, toStringRecord } from "./utils.ts";
 
 const GENERIC_GLOBAL_CONFIG_PATH = join(homedir(), ".config", "mcp", "mcp.json");
 const AGENTS_GLOBAL_CONFIG_PATHS = [
@@ -67,8 +67,10 @@ export const KNOWN_SERVER_PRESETS: readonly KnownServerPreset[] = [
   {
     id: "github",
     name: "GitHub",
-    summary: "Work with GitHub through your Copilot account.",
-    entry: { url: "https://api.githubcopilot.com/mcp", auth: "oauth", protocolVersion: "auto" },
+    summary: "Work with GitHub using your GitHub CLI sign-in. Needs `gh` installed and `gh auth login` done.",
+    // GitHub's OAuth server has no dynamic client registration, so MCP OAuth can't sign in;
+    // the GitHub CLI token works and is read at connect time, never written to config.
+    entry: { url: "https://api.githubcopilot.com/mcp/", auth: "bearer", bearerToken: "!gh auth token", protocolVersion: "auto" },
   },
   {
     id: "chrome-devtools",
@@ -274,7 +276,98 @@ function legacyMcpConfigHasContent(filePath: string): boolean {
   }
 }
 
-export function getLegacyMcpMigrationNotices(cwd = process.cwd(), overridePath?: string): string[] {
+/**
+ * "model" notices are safe for the model-visible mcp status; "ui" notices (OpenCode ignored settings,
+ * dropped url-override credentials) are for the startup notice, /mcp-adapter and doctor only.
+ */
+export function getLegacyMcpMigrationNotices(cwd = process.cwd(), overridePath?: string, scope: "all" | "model" | "ui" = "all"): string[] {
+  return [
+    ...(scope !== "ui" ? getPiMcpConfigNotices(cwd, overridePath) : []),
+    ...(scope !== "model" ? [...getOpenCodeImportNotices(cwd, overridePath), ...getDroppedCredentialNotices(cwd, overridePath)] : []),
+  ];
+}
+
+/** server name -> credential field -> the file that supplied it. */
+type CredentialFiles = Map<string, Map<string, string>>;
+
+function credentialFiles(servers: Record<string, ServerEntry>, fileOf: (name: string, field: string) => string): CredentialFiles {
+  return new Map(Object.entries(servers).map(([name, definition]) => [
+    name,
+    new Map(CREDENTIAL_FIELDS.filter((field) => definition[field] !== undefined).map((field) => [field, fileOf(name, field)])),
+  ]));
+}
+
+/**
+ * Replays the server merges of loadMcpConfigWithSources with the file behind each credential field,
+ * and reports the fields mergeServerMaps drops because a later file points the server at another url.
+ */
+function getDroppedCredentialNotices(cwd: string, overridePath?: string): string[] {
+  const notices: string[] = [];
+  const merge = (
+    base: Record<string, ServerEntry>,
+    baseFiles: CredentialFiles,
+    next: Record<string, ServerEntry>,
+    nextFiles: CredentialFiles,
+    urlFile: (name: string) => string,
+  ): [Record<string, ServerEntry>, CredentialFiles] => {
+    const files: CredentialFiles = new Map(baseFiles);
+    for (const [name, definition] of Object.entries(next)) {
+      const existing = base[name];
+      const fieldFiles = new Map(files.get(name));
+      const byFile = new Map<string, string[]>();
+      for (const field of existing ? droppedUrlBoundAuth(existing, definition) : []) {
+        const from = fieldFiles.get(field);
+        if (from !== undefined) byFile.set(from, [...byFile.get(from) ?? [], field]);
+        fieldFiles.delete(field);
+      }
+      for (const [from, fields] of byFile) {
+        notices.push(`"${name}": ignoring ${fields.join(", ")} from ${from}, because ${urlFile(name)} sets a different url for this server. Use one url, or set ${fields.length === 1 ? "it" : "them"} next to that url.`);
+      }
+      for (const [field, path] of nextFiles.get(name) ?? []) fieldFiles.set(field, path);
+      files.set(name, fieldFiles);
+    }
+    return [mergeServerMaps(base, next), files];
+  };
+
+  const host = !isExclusiveConfigMode() && getConfiguredHostConfigDiscovery(overridePath, cwd) === "on"
+    ? loadDiscoveredHostConfigs(cwd)
+    : { config: { mcpServers: {} }, serverSources: new Map<string, ImportedServerSource>(), keySources: undefined };
+  const hostFile = (name: string, field: string) =>
+    host.keySources?.get(name)?.get(field) ?? host.serverSources.get(name)?.path ?? "a host config";
+  let servers = host.config.mcpServers;
+  let files = credentialFiles(servers, hostFile);
+  const sourceSpecs = getConfigSources(overridePath, cwd);
+  const piProjectSource = sourceSpecs.find((source) => source.id === "pi-mcp-project");
+  const piProjectNames = Object.keys((piProjectSource && readPiMcpConfig(piProjectSource.readPath))?.mcpServers ?? {});
+  const exclusiveImports = getExclusiveImportKinds(sourceSpecs, cwd);
+  for (const source of sourceSpecs) {
+    if (source.active === false) continue;
+    const loaded = readSourceForUse(source, cwd, { mcpServers: servers }, exclusiveImports);
+    if (!loaded) continue;
+    if (source.id === "pi-mcp-global") {
+      for (const name of piProjectNames) delete loaded.mcpServers[name];
+    }
+    // The same two merges as expandImports and mergeConfigs: the file's own entries over its imports,
+    // then the file over the files before it.
+    const imported = expandImports({ ...loaded, mcpServers: {} }, cwd);
+    // An OpenCode project entry can inherit a credential from the global file, so name the file per key.
+    const importFile = (name: string, field: string) =>
+      imported.keySources?.get(name)?.get(field) ?? imported.serverSources.get(name)?.path ?? source.readPath;
+    const ownFile = () => source.readPath;
+    const [fileServers, fileFiles] = merge(
+      imported.config.mcpServers,
+      credentialFiles(imported.config.mcpServers, importFile),
+      loaded.mcpServers,
+      credentialFiles(loaded.mcpServers, ownFile),
+      ownFile,
+    );
+    const urlFile = (name: string) => typeof loaded.mcpServers[name]?.url === "string" ? source.readPath : importFile(name, "url");
+    [servers, files] = merge(servers, files, fileServers, fileFiles, urlFile);
+  }
+  return notices;
+}
+
+function getPiMcpConfigNotices(cwd: string, overridePath?: string): string[] {
   if (piMcpConfigEnabled) {
     return getConfigSources(overridePath, cwd).flatMap((source) => {
       const file = isPiMcpSource(source.id) || source.nativePi ? readPiMcpConfig(source.readPath) : null;
@@ -304,6 +397,41 @@ export function getLegacyMcpMigrationNotices(cwd = process.cwd(), overridePath?:
       ? `Merge ${source} into ${target}, then remove ${source}.`
       : `Move it with: mv ${JSON.stringify(source)} ${JSON.stringify(target)}`;
     return [`pi-mcp-adapter no longer reads ${source}. ${fix}`];
+  });
+}
+
+/** Settings OpenCode drops from an active `opencode` import, grouped by the file that defines each server. */
+function getOpenCodeImportNotices(cwd: string, overridePath?: string): string[] {
+  const sourceSpecs = getConfigSources(overridePath, cwd);
+  const exclusiveImports = getExclusiveImportKinds(sourceSpecs, cwd);
+  // Mirror readSourceForUse's import selection without expanding the imports.
+  const sourceImports = (source: ConfigSourceSpec): ImportKind[] | undefined => {
+    const raw = readSourceConfig(source.id, source.readPath, cwd, source.nativePi);
+    if (!raw) return undefined;
+    if (exclusiveImports !== undefined && (source.id === "explicit-read-only" || source.id === "pi-adapter-overlay")) return exclusiveImports;
+    if (source.projection !== "adapter" && isReadOnlyImportedPath(source.readPath, cwd)) return undefined;
+    return raw.imports;
+  };
+  const active = (!isExclusiveConfigMode() && getConfiguredHostConfigDiscovery(overridePath, cwd) === "on")
+    || sourceSpecs.some((source) => source.active !== false && sourceImports(source)?.includes("opencode"));
+  const imported = active ? loadImportedConfig("opencode", cwd, "Failed to inspect imported MCP config from opencode:") : null;
+  if (!imported) return [];
+  // Warn only where the OpenCode import is still the server's definition, matching /mcp-adapter.
+  const provenance = getServerProvenance(overridePath, cwd);
+  // Name the file each key came from: a project entry can inherit a stray key from the global file.
+  const byFile = new Map<string, Map<string, string[]>>();
+  for (const [name, keys] of getOpenCodeIgnoredSettings(imported.value)) {
+    if (provenance.get(name)?.ignoredSettingsSource !== "opencode") continue;
+    for (const key of keys) {
+      const path = imported.keySources?.get(name)?.get(key) ?? imported.path;
+      const servers = byFile.get(path) ?? new Map<string, string[]>();
+      servers.set(name, [...servers.get(name) ?? [], describeOpenCodeIgnoredKey(key)]);
+      byFile.set(path, servers);
+    }
+  }
+  return [...byFile].map(([path, servers]) => {
+    const ignored = [...servers].map(([name, settings]) => `"${name}": ${settings.join(", ")}`);
+    return `${path}: OpenCode ignores these settings, so the import does too (details in /mcp-adapter): ${ignored.join("; ")}.`;
   });
 }
 
@@ -513,6 +641,8 @@ interface ImportedServerSource {
 interface LoadedHostConfig {
   config: McpConfig;
   serverSources: Map<string, ImportedServerSource>;
+  /** OpenCode imports only: the file that last set each key of each server. */
+  keySources?: Map<string, Map<string, string>>;
 }
 
 export const MCP_CONFIG_SOURCE_METADATA = Symbol.for("pi-mcp-adapter/config-source-metadata");
@@ -695,6 +825,7 @@ function isAgentsImportActive(sourceSpecs: ConfigSourceSpec[], cwd: string): boo
 function loadDiscoveredHostConfigs(cwd: string): LoadedHostConfig {
   let config: McpConfig = { mcpServers: {} };
   const serverSources = new Map<string, ImportedServerSource>();
+  const keySources = new Map<string, Map<string, string>>();
   for (const importKind of HOST_IMPORT_KINDS) {
     const imported = loadImportedConfig(importKind, cwd, `Failed to discover imported MCP config from ${importKind}:`);
     if (!imported) continue;
@@ -705,9 +836,13 @@ function loadDiscoveredHostConfigs(cwd: string): LoadedHostConfig {
     for (const name of Object.keys(servers)) {
       const source = imported.serverSources.get(name);
       if (source?.scope === "project" || !serverSources.has(name)) serverSources.set(name, source ?? imported.source);
+      const keys = imported.keySources?.get(name);
+      // A later kind without per-key sources must not leave an earlier kind's file attributed to its fields.
+      if (keys) keySources.set(name, new Map([...keySources.get(name) ?? [], ...keys]));
+      else keySources.delete(name);
     }
   }
-  return { config, serverSources };
+  return { config, serverSources, keySources };
 }
 
 function getConfigConflicts(
@@ -1144,6 +1279,18 @@ function mergeConfigs(base: McpConfig, next: McpConfig): McpConfig {
 // otherwise the original endpoint's credentials would be shipped to the new
 // url. See the SECURITY note in mergeServerMaps.
 const URL_BOUND_AUTH_FIELDS = ["headers", "bearerToken", "bearerTokenEnv", "bearerTokenStore", "requestHeadersCommand", "caFile"] as const;
+const CREDENTIAL_FIELDS = [...URL_BOUND_AUTH_FIELDS, "auth", "oauth"] as const;
+
+/** The credential fields of `existing` that mergeServerMaps drops for `definition`'s different url. */
+function droppedUrlBoundAuth(existing: ServerEntry, definition: ServerEntry): (typeof CREDENTIAL_FIELDS)[number][] {
+  if (typeof definition.url !== "string" || definition.url === existing.url) return [];
+  return CREDENTIAL_FIELDS.filter((field) => {
+    if (Object.hasOwn(definition, field)) return false;
+    if (field === "auth") return typeof existing.auth === "object";
+    if (field === "oauth") return existing.oauth !== undefined && existing.oauth !== false;
+    return existing[field] !== undefined;
+  });
+}
 
 function mergeServerMaps(
   base: Record<string, ServerEntry>,
@@ -1190,13 +1337,10 @@ function mergeServerMaps(
     }
     if (existing && typeof definition.url === "string" && definition.url !== existing.url) {
       if (baseEntry === existing) baseEntry = { ...existing };
-      for (const field of URL_BOUND_AUTH_FIELDS) {
+      // Provider tokens (object `auth`) and OAuth config are bound to the url too; the startup
+      // notice reports exactly these fields, so both read the one rule.
+      for (const field of droppedUrlBoundAuth(existing, definition)) {
         delete baseEntry[field];
-      }
-      // A provider token is bound to the url that asked for it, like the fields above.
-      if (typeof baseEntry.auth === "object") delete baseEntry.auth;
-      if (baseEntry.oauth !== false) {
-        delete baseEntry.oauth;
       }
     }
     if (existing && Object.hasOwn(definition, "env") && isBuiltInAgentPlugin(existing, "env") && !Object.hasOwn(definition, "literalEnv")) {
@@ -1269,6 +1413,7 @@ function expandImports(config: McpConfig, cwd = process.cwd()): LoadedHostConfig
 
   const importedServers: Record<string, ServerEntry> = {};
   const serverSources = new Map<string, ImportedServerSource>();
+  const keySources = new Map<string, Map<string, string>>();
   for (const importKind of config.imports) {
     const imported = loadImportedConfig(importKind, cwd, `Failed to import MCP config from ${importKind}:`);
     if (!imported) continue;
@@ -1278,6 +1423,8 @@ function expandImports(config: McpConfig, cwd = process.cwd()): LoadedHostConfig
       if (!importedServers[name]) {
         importedServers[name] = definition;
         serverSources.set(name, imported.serverSources.get(name) ?? imported.source);
+        const keys = imported.keySources?.get(name);
+        if (keys) keySources.set(name, keys);
       }
     }
   }
@@ -1290,6 +1437,7 @@ function expandImports(config: McpConfig, cwd = process.cwd()): LoadedHostConfig
       mcpServers: mergeServerMaps(importedServers, config.mcpServers),
     },
     serverSources,
+    keySources,
   };
 }
 
@@ -1331,7 +1479,14 @@ function loadImportedConfig(
   importKind: ImportKind,
   cwd: string,
   warningPrefix: string,
-): { path: string; value: unknown; source: ImportedServerSource; serverSources: Map<string, ImportedServerSource> } | null {
+): {
+  path: string;
+  value: unknown;
+  source: ImportedServerSource;
+  serverSources: Map<string, ImportedServerSource>;
+  /** OpenCode only: the file that last set each key of each server, in merge order. */
+  keySources?: Map<string, Map<string, string>>;
+} | null {
   if (importKind === "agents") {
     // .agents is a compatibility input, not an adapter config. Explicit
     // imports may use its server definitions, but never its settings/imports.
@@ -1363,6 +1518,7 @@ function loadImportedConfig(
     let merged: Record<string, unknown> = {};
     let highestPrecedenceSource: ImportedServerSource | undefined;
     const serverSources = new Map<string, ImportedServerSource>();
+    const keySources = new Map<string, Map<string, string>>();
 
     for (const source of resolveImportCandidates(importKind, cwd)) {
       const { path } = source;
@@ -1392,7 +1548,13 @@ function loadImportedConfig(
             }];
           }));
           merged = mergeOpenCodeConfigs(merged, { ...imported, mcp: normalized });
-          for (const name of Object.keys(normalized)) serverSources.set(name, source);
+          for (const [name, entry] of Object.entries(normalized)) {
+            serverSources.set(name, source);
+            if (!isRecord(entry)) continue;
+            const keys = keySources.get(name) ?? new Map<string, string>();
+            for (const key of Object.keys(entry)) keys.set(key, path);
+            keySources.set(name, keys);
+          }
           highestPrecedenceSource = source;
         }
       } catch (error) {
@@ -1410,6 +1572,7 @@ function loadImportedConfig(
       value: merged,
       source: highestPrecedenceSource,
       serverSources,
+      keySources,
     };
   }
 
@@ -1677,7 +1840,7 @@ function toServerEntries(servers: unknown): Record<string, ServerEntry> {
       const error = typeof provider !== "string" || !provider ? "auth.provider must be a provider name"
         : typeof entry.url !== "string" ? "auth.provider requires a url"
         // A URL with env references is checked once resolved, when it connects.
-        : getMissingEnvVars(entry.url, {}).length > 0 ? undefined
+        : interpolateEnvVars(entry.url, {}) !== entry.url ? undefined
         : providerAuthUrlError(entry.url);
       if (error) {
         console.warn(`Ignoring MCP server "${name}": ${error}`);
@@ -1705,6 +1868,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isStringRecord(value: unknown): value is Record<string, string> {
   return isRecord(value) && Object.values(value).every((entry) => typeof entry === "string");
+}
+
+// OpenCode's schema allows only these keys on a server (V1 and V2 forms) and silently drops the rest.
+const OPENCODE_LOCAL_SERVER_KEYS = new Set(["type", "command", "cwd", "environment", "enabled", "disabled", "codemode", "timeout", "protocol"]);
+const OPENCODE_REMOTE_SERVER_KEYS = new Set(["type", "url", "headers", "oauth", "enabled", "disabled", "codemode", "timeout", "protocol"]);
+
+/** Keys of imported OpenCode servers that OpenCode ignores, so the import ignores them too. */
+function getOpenCodeIgnoredSettings(merged: unknown): Map<string, string[]> {
+  const ignored = new Map<string, string[]>();
+  const entries = isRecord(merged) && isRecord(merged.mcp) ? merged.mcp : {};
+  for (const name of Object.keys(extractServers(merged, "opencode"))) {
+    const entry = entries[name];
+    if (!isRecord(entry) || (entry.type !== "local" && entry.type !== "remote")) continue;
+    const allowed = entry.type === "local" ? OPENCODE_LOCAL_SERVER_KEYS : OPENCODE_REMOTE_SERVER_KEYS;
+    const keys = Object.keys(entry).filter((key) => !allowed.has(key));
+    if (keys.length > 0) ignored.set(name, keys);
+  }
+  return ignored;
+}
+
+function describeOpenCodeIgnoredKey(key: string): string {
+  return key === "env" ? `env (OpenCode reads "environment"; rename it)` : key;
 }
 
 function mergeOpenCodeConfigs(base: Record<string, unknown>, next: Record<string, unknown>): Record<string, unknown> {
@@ -2425,15 +2610,20 @@ export function getServerProvenance(overridePath?: string, cwd = process.cwd()):
   const provenance = new Map<string, ServerProvenance>();
   const globalAdapterPath = getPiGlobalConfigPath(undefined, cwd);
   const hostDiscoveryOn = !isExclusiveConfigMode() && getConfiguredHostConfigDiscovery(overridePath, cwd) === "on";
+  const importProvenance = (importKind: ImportKind, value: unknown, path: string): Map<string, ServerProvenance> => {
+    const ignored = importKind === "opencode" ? getOpenCodeIgnoredSettings(value) : new Map<string, string[]>();
+    return new Map(Object.keys(extractServers(value, importKind)).map((name): [string, ServerProvenance] => {
+      const ignoredSettings = ignored.get(name)?.map(describeOpenCodeIgnoredKey);
+      // Keep writes inside adapter-owned storage even though the source is external.
+      return [name, { path, kind: "import", importKind, ...(ignoredSettings ? { ignoredSettings, ignoredSettingsSource: "opencode" } : {}) }];
+    }));
+  };
 
   if (hostDiscoveryOn) {
     for (const importKind of HOST_IMPORT_KINDS) {
       const imported = loadImportedConfig(importKind, cwd, `Failed to inspect imported MCP config from ${importKind}:`);
       if (!imported) continue;
-      for (const name of Object.keys(extractServers(imported.value, importKind))) {
-        // Keep writes inside adapter-owned storage even though the source is external.
-        provenance.set(name, { path: globalAdapterPath, kind: "import", importKind });
-      }
+      for (const [name, prov] of importProvenance(importKind, imported.value, globalAdapterPath)) provenance.set(name, prov);
     }
   }
 
@@ -2448,15 +2638,26 @@ export function getServerProvenance(overridePath?: string, cwd = process.cwd()):
     if (!loaded) continue;
     const adapterPath = getAdapterWritePath(source, cwd);
     if (loaded.imports?.length) {
+      // Load precedence (expandImports + mergeConfigs): the first import in a file wins, and a later file replaces earlier ones.
+      const importedHere = new Set<string>();
       for (const importKind of loaded.imports) {
         const imported = loadImportedConfig(importKind, cwd, `Failed to inspect imported MCP config from ${importKind}:`);
         if (!imported) continue;
 
-        const servers = extractServers(imported.value, importKind);
-        for (const name of Object.keys(servers)) {
-          if (!provenance.has(name)) {
-            provenance.set(name, { path: adapterPath, kind: "import", importKind });
+        for (const [name, prov] of importProvenance(importKind, imported.value, adapterPath)) {
+          if (importedHere.has(name)) continue;
+          importedHere.add(name);
+          // path/kind stay first-wins (stable write targets); only the ignored-settings report follows load precedence.
+          const existing = provenance.get(name);
+          if (!existing) {
+            provenance.set(name, prov);
+            continue;
           }
+          const { ignoredSettings: _stale, ignoredSettingsSource: _staleSource, ...base } = existing;
+          provenance.set(name, {
+            ...base,
+            ...(prov.ignoredSettings ? { ignoredSettings: prov.ignoredSettings, ignoredSettingsSource: prov.ignoredSettingsSource } : {}),
+          });
         }
       }
     }
@@ -2464,12 +2665,23 @@ export function getServerProvenance(overridePath?: string, cwd = process.cwd()):
     for (const name of Object.keys(loaded.mcpServers)) {
       // Adapter writes always target adapter-owned files, even when the entry
       // originated in a shared/native/imported source.
-      const ignoredSettings = loaded.ignoredSettings ? loaded.ignoredSettings.get(name) : provenance.get(name)?.ignoredSettings;
+      // Only an entry that replaces the server (as in mergeServerMaps) drops the list below it; an overlay such as
+      // `directTools` alone keeps the imported definition, so its OpenCode ignored settings still apply.
+      const below = provenance.get(name);
+      const entry = loaded.mcpServers[name];
+      const replaces = typeof entry?.command === "string" || typeof entry?.url === "string" || typeof entry?.socket === "string";
+      // Pi native files always carry their own (possibly empty) list and never inherit one.
+      // Other sources inherit unless the entry replaces an OpenCode-sourced list.
+      const own = loaded.ignoredSettings?.get(name);
+      const inherited = loaded.ignoredSettings === undefined
+        && (!replaces || below?.ignoredSettingsSource !== "opencode") && below?.ignoredSettings !== undefined
+        ? { ignoredSettings: below.ignoredSettings, ...(below.ignoredSettingsSource ? { ignoredSettingsSource: below.ignoredSettingsSource } : {}) }
+        : {};
       provenance.set(name, {
         path: adapterPath,
         kind: source.kind,
         ...(source.importKind !== undefined ? { importKind: source.importKind } : {}),
-        ...(ignoredSettings !== undefined ? { ignoredSettings } : {}),
+        ...(own !== undefined ? { ignoredSettings: own } : inherited),
       });
     }
     effectiveConfig = mergeConfigs(effectiveConfig, expandImports(loaded, cwd).config);

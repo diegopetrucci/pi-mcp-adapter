@@ -12,8 +12,8 @@ import { guardMcpOutput, guardedMcpDetails, resolveMcpOutputGuardOptions, script
 import { maybeStartUiSession, summarizeUiSessionResult, type UiSessionRuntime } from "./ui-session.ts";
 import { isMcpUiEnabled } from "./ui-viewer-preference.ts";
 import { isServerDisabled } from "./types.ts";
-import { authenticate, supportsOAuth } from "./mcp-auth-flow.ts";
-import { formatAuthRequiredMessage, normalizeToolArguments, resolveServerUrl, withToolCallIdMeta } from "./utils.ts";
+import { authenticate } from "./mcp-auth-flow.ts";
+import { formatAuthRequiredMessage, normalizeToolArguments, resolveServerUrl, supportsOAuth, withToolCallIdMeta } from "./utils.ts";
 import { SessionRecoveryAuthRequiredError, withSessionRecovery } from "./session-recovery.ts";
 import { combineAbortSignals, isAbortError } from "./runtime-owner.ts";
 import { callToolViaTaskSession } from "./mcp-tasks.ts";

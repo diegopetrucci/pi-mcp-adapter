@@ -10,6 +10,7 @@ import type {
 import type { McpExtensionState } from "./state.ts";
 import { getLegacyMcpMigrationNotices, writeProjectServerDisabledOverride } from "./config.ts";
 import type { DirectToolSpec, McpAdapterOptions, McpConfig } from "./types.ts";
+import { MCP_GATEWAY_ACTIONS_TEXT } from "./types.ts";
 import {
   showStatus,
   showTools,
@@ -30,7 +31,7 @@ import {
   executeAuthStart,
   executeCall,
   executeConnect,
-  executeDescribe,
+  executeGuardedDescribe,
   executeList,
   executeSearch,
   executeStatus,
@@ -565,7 +566,8 @@ export function createMcpRuntime(
         state = nextState;
         nextState.statusEvents ??= pi.events;
         if (config === undefined) {
-          nextState.migrationNotices = getLegacyMcpMigrationNotices(ctx.cwd, earlyConfigPath);
+          nextState.migrationNotices = getLegacyMcpMigrationNotices(ctx.cwd, earlyConfigPath, "model");
+          nextState.uiNotices = getLegacyMcpMigrationNotices(ctx.cwd, earlyConfigPath, "ui");
         }
         nextState.scriptTool = scriptMode;
         const previousMetadataHook = nextState.onToolMetadataUpdated;
@@ -964,6 +966,13 @@ export function createMcpRuntime(
         assertCurrent();
         return result;
       }
+      // Any other action would otherwise fall through to a lower-priority mode and look like success.
+      if (params.action !== undefined) {
+        return {
+          content: [{ type: "text" as const, text: `Unknown action ${JSON.stringify(params.action)}. Valid actions: ${MCP_GATEWAY_ACTIONS_TEXT}.` }],
+          details: { mode: "action", error: "unknown_action", action: params.action },
+        };
+      }
       if (params.tool) {
         const result = await executeCall(state, params.tool, parsedArgs, params.server, () => pi.getAllTools(), executionSignal, undefined, undefined, _toolCallId);
         assertCurrent();
@@ -1010,7 +1019,7 @@ export function createMcpRuntime(
         }
       }
       if (params.describe) {
-        const result = await executeDescribe(state, params.describe, params.server);
+        const result = await executeGuardedDescribe(state, params.describe, params.server);
         assertCurrent();
         return result;
       }

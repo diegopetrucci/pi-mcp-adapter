@@ -2351,6 +2351,256 @@ describe("config discovery", () => {
     });
   });
 
+  it("reports settings OpenCode ignores on imported local servers instead of reading them", async () => {
+    const home = mkdtempSync(join(tmpdir(), "pi-mcp-opencode-ignored-home-"));
+    const project = mkdtempSync(join(tmpdir(), "pi-mcp-opencode-ignored-project-"));
+    process.env.HOME = home;
+    process.chdir(project);
+    const adapterPath = join(home, ".pi", "agent", "mcp-adapter.json");
+    const openCodePath = join(home, ".config", "opencode", "opencode.json");
+    writeJson(adapterPath, { imports: ["opencode"], mcpServers: {} });
+    writeJson(openCodePath, {
+      mcp: {
+        calendar: { type: "local", command: ["calendar-mcp"], enabled: true, env: { GOOGLE_OAUTH_CREDENTIALS: "/keys.json" }, args: ["--x"] },
+        plain: { type: "local", command: ["plain-mcp"], environment: { TOKEN: "t" } },
+      },
+    });
+
+    const { getLegacyMcpMigrationNotices, getServerProvenance, loadMcpConfig } = await import("../config.ts");
+    const { createMcpPanel } = await import("../mcp-panel.ts");
+    const config = loadMcpConfig();
+    expect(config.mcpServers).toEqual({
+      calendar: { command: "calendar-mcp", args: [] },
+      plain: { command: "plain-mcp", args: [], env: { TOKEN: "t" } },
+    });
+    const hint = `env (OpenCode reads "environment"; rename it)`;
+    expect(getLegacyMcpMigrationNotices(project)).toEqual([
+      `${openCodePath}: OpenCode ignores these settings, so the import does too (details in /mcp-adapter): "calendar": ${hint}, args.`,
+    ]);
+    // The model-visible scope never carries the OpenCode ignored-settings notice.
+    expect(getLegacyMcpMigrationNotices(project, undefined, "model")).toEqual([]);
+    expect(getLegacyMcpMigrationNotices(project, undefined, "ui")).toHaveLength(1);
+    const provenance = getServerProvenance(undefined, project);
+    expect(provenance.get("plain")).toEqual({ path: adapterPath, kind: "import", importKind: "opencode" });
+    const callbacks = {
+      reconnect: async () => true,
+      canAuthenticate: () => false,
+      authenticate: async () => ({ ok: false }),
+      getConnectionStatus: () => "idle" as const,
+      refreshCacheAfterReconnect: () => null,
+    };
+    const panel = createMcpPanel(config, null, provenance, callbacks, { requestRender: () => {} }, () => {});
+    const output = panel.render(140).join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+    panel.dispose();
+    expect(output).toContain(`Ignored OpenCode settings: ${hint}, args`);
+  });
+
+  it("reports settings OpenCode ignores on imported remote servers", async () => {
+    const home = mkdtempSync(join(tmpdir(), "pi-mcp-opencode-ignored-remote-home-"));
+    const project = mkdtempSync(join(tmpdir(), "pi-mcp-opencode-ignored-remote-project-"));
+    process.env.HOME = home;
+    process.chdir(project);
+    const adapterPath = join(home, ".pi", "agent", "mcp-adapter.json");
+    const openCodePath = join(home, ".config", "opencode", "opencode.json");
+    writeJson(adapterPath, { imports: ["opencode"], mcpServers: {} });
+    writeJson(openCodePath, {
+      mcp: {
+        docs: { type: "remote", url: "https://docs.test/mcp", headers: { Authorization: "Bearer t" }, directTools: true },
+        plain: { type: "remote", url: "https://plain.test/mcp", headers: { Authorization: "Bearer t" }, oauth: false, enabled: true, timeout: 5000 },
+      },
+    });
+
+    const { getLegacyMcpMigrationNotices, getServerProvenance, loadMcpConfig } = await import("../config.ts");
+    expect(loadMcpConfig().mcpServers).toEqual({
+      docs: { url: "https://docs.test/mcp", headers: { Authorization: "Bearer t" } },
+      plain: { url: "https://plain.test/mcp", headers: { Authorization: "Bearer t" }, oauth: false },
+    });
+    expect(getLegacyMcpMigrationNotices(project)).toEqual([
+      `${openCodePath}: OpenCode ignores these settings, so the import does too (details in /mcp-adapter): "docs": directTools.`,
+    ]);
+    const provenance = getServerProvenance(undefined, project);
+    expect(provenance.get("docs")?.ignoredSettings).toEqual(["directTools"]);
+    expect(provenance.get("plain")).toEqual({ path: adapterPath, kind: "import", importKind: "opencode" });
+  });
+
+  it("says which file's credentials a url override in another file drops", async () => {
+    const home = mkdtempSync(join(tmpdir(), "pi-mcp-dropped-credentials-home-"));
+    const project = mkdtempSync(join(tmpdir(), "pi-mcp-dropped-credentials-project-"));
+    process.env.HOME = home;
+    process.chdir(project);
+    const sharedPath = join(home, ".config", "mcp", "mcp.json");
+    const adapterPath = join(home, ".pi", "agent", "mcp-adapter.json");
+    const headers = { Authorization: "Bearer secret-token" };
+    writeJson(sharedPath, { mcpServers: { github: { url: "https://api.githubcopilot.com/mcp/", headers } } });
+    writeJson(adapterPath, { mcpServers: { github: { url: "https://api.githubcopilot.com/mcp", auth: "oauth" } } });
+
+    const { getLegacyMcpMigrationNotices, loadMcpConfig } = await import("../config.ts");
+    expect(loadMcpConfig(undefined, project).mcpServers.github).toEqual({ url: "https://api.githubcopilot.com/mcp", auth: "oauth" });
+    expect(getLegacyMcpMigrationNotices(project)).toEqual([
+      `"github": ignoring headers from ${sharedPath}, because ${adapterPath} sets a different url for this server. Use one url, or set it next to that url.`,
+    ]);
+
+    writeJson(adapterPath, { mcpServers: { github: { url: "https://api.githubcopilot.com/mcp/", auth: "oauth" } } });
+    expect(getLegacyMcpMigrationNotices(project)).toEqual([]);
+
+    writeJson(adapterPath, { mcpServers: { github: { url: "https://api.githubcopilot.com/mcp", headers } } });
+    expect(getLegacyMcpMigrationNotices(project)).toEqual([]);
+  });
+
+  it("names the OpenCode file that supplied a dropped credential, not the project file that inherits it", async () => {
+    const home = mkdtempSync(join(tmpdir(), "pi-mcp-dropped-opencode-home-"));
+    const project = realpathSync(mkdtempSync(join(tmpdir(), "pi-mcp-dropped-opencode-project-")));
+    process.env.HOME = home;
+    process.chdir(project);
+    const globalOpenCode = join(home, ".config", "opencode", "opencode.json");
+    const adapterPath = join(home, ".pi", "agent", "mcp-adapter.json");
+    writeJson(globalOpenCode, { mcp: { docs: { type: "remote", url: "https://docs.test/mcp", headers: { Authorization: "Bearer t" } } } });
+    writeJson(join(project, "opencode.json"), { mcp: { docs: { timeout: 5000 } } });
+    writeJson(adapterPath, { imports: ["opencode"], mcpServers: { docs: { url: "https://docs.test/v2/mcp" } } });
+
+    const { getLegacyMcpMigrationNotices } = await import("../config.ts");
+    expect(getLegacyMcpMigrationNotices(project)).toContain(
+      `"docs": ignoring headers from ${globalOpenCode}, because ${adapterPath} sets a different url for this server. Use one url, or set it next to that url.`,
+    );
+  });
+
+  it("reports an env key a project OpenCode entry inherits from the global file, against the global file", async () => {
+    const home = mkdtempSync(join(tmpdir(), "pi-mcp-opencode-ignored-merge-home-"));
+    const project = realpathSync(mkdtempSync(join(tmpdir(), "pi-mcp-opencode-ignored-merge-project-")));
+    process.env.HOME = home;
+    process.chdir(project);
+    const adapterPath = join(home, ".pi", "agent", "mcp-adapter.json");
+    const globalOpenCode = join(home, ".config", "opencode", "opencode.json");
+    writeJson(adapterPath, { imports: ["opencode"], mcpServers: {} });
+    writeJson(globalOpenCode, {
+      mcp: { calendar: { type: "local", command: ["calendar-mcp"], env: { FROM: "global" } } },
+    });
+    writeJson(join(project, "opencode.json"), { mcp: { calendar: { environment: { FROM: "project" } } } });
+
+    const { getLegacyMcpMigrationNotices, getProjectPiConfigPath, getServerProvenance, loadMcpConfig } = await import("../config.ts");
+    expect(loadMcpConfig().mcpServers.calendar).toEqual({ command: "calendar-mcp", args: [], env: { FROM: "project" } });
+    const hint = `env (OpenCode reads "environment"; rename it)`;
+    expect(getServerProvenance(undefined, project).get("calendar")?.ignoredSettings).toEqual([hint]);
+    expect(getLegacyMcpMigrationNotices(project)).toEqual([
+      `${globalOpenCode}: OpenCode ignores these settings, so the import does too (details in /mcp-adapter): "calendar": ${hint}.`,
+    ]);
+
+    // An adapter entry that redefines the server replaces the import, so the OpenCode line no longer applies to it.
+    writeJson(adapterPath, { imports: ["opencode"], mcpServers: { calendar: { command: "calendar-mcp", env: { FROM: "adapter" } } } });
+    expect(getServerProvenance(undefined, project).get("calendar")).toEqual({ path: adapterPath, kind: "user" });
+    expect(getLegacyMcpMigrationNotices(project)).toEqual([]);
+
+    // A project file that imports OpenCode replaces the global definition, so the warning comes back.
+    writeJson(adapterPath, { mcpServers: { calendar: { command: "calendar-mcp", env: { FROM: "adapter" } } } });
+    writeJson(getProjectPiConfigPath(project), { imports: ["opencode"] });
+    expect(loadMcpConfig(undefined, project).mcpServers.calendar).toEqual({ command: "calendar-mcp", args: [], env: { FROM: "project" } });
+    expect(getLegacyMcpMigrationNotices(project)).toHaveLength(1);
+  });
+
+  it("keeps first-wins provenance and direct-tools write target when a later import also provides the server", async () => {
+    const home = mkdtempSync(join(tmpdir(), "pi-mcp-prov-first-home-"));
+    const project = realpathSync(mkdtempSync(join(tmpdir(), "pi-mcp-prov-first-project-")));
+    process.env.HOME = home;
+    process.chdir(project);
+    const adapterPath = join(home, ".pi", "agent", "mcp-adapter.json");
+    writeJson(adapterPath, { mcpServers: { x: { command: "x-global" } } });
+    writeJson(join(project, ".mcp.json"), { imports: ["opencode"], mcpServers: {} });
+    writeJson(join(home, ".config", "opencode", "opencode.json"), {
+      mcp: { x: { type: "local", command: ["x-open"], args: ["--a"] } },
+    });
+
+    const { getServerProvenance, loadMcpConfig, writeDirectToolsConfig } = await import("../config.ts");
+    const provenance = getServerProvenance(undefined, project);
+    // Same path/kind as before the import existed; only the ignored-settings report follows the loaded definition.
+    expect(provenance.get("x")).toMatchObject({ path: adapterPath, kind: "user" });
+    expect(provenance.get("x")?.importKind).toBeUndefined();
+    expect(provenance.get("x")?.ignoredSettings).toEqual(["args"]);
+    expect(provenance.get("x")?.ignoredSettingsSource).toBe("opencode");
+
+    writeDirectToolsConfig(new Map([["x", true]]), provenance, loadMcpConfig(undefined, project), project);
+    expect(JSON.parse(readFileSync(adapterPath, "utf8")).mcpServers.x).toMatchObject({ directTools: true });
+    expect(existsSync(join(project, ".pi", "mcp-adapter.json"))).toBe(false);
+  });
+
+  it("keeps OpenCode ignored settings when a source only overlays the imported server", async () => {
+    const home = mkdtempSync(join(tmpdir(), "pi-mcp-prov-overlay-home-"));
+    const project = realpathSync(mkdtempSync(join(tmpdir(), "pi-mcp-prov-overlay-project-")));
+    process.env.HOME = home;
+    process.chdir(project);
+    const adapterPath = join(home, ".pi", "agent", "mcp-adapter.json");
+    const openCodePath = join(home, ".config", "opencode", "opencode.json");
+    writeJson(adapterPath, { imports: ["opencode"], mcpServers: { docs: { directTools: true } } });
+    writeJson(openCodePath, {
+      mcp: { docs: { type: "remote", url: "https://docs.test/mcp", headers: { Authorization: "Bearer t" }, directTools: true } },
+    });
+
+    const { getLegacyMcpMigrationNotices, getServerProvenance } = await import("../config.ts");
+    const provenance = getServerProvenance(undefined, project).get("docs");
+    expect(provenance?.ignoredSettings).toEqual(["directTools"]);
+    expect(provenance?.ignoredSettingsSource).toBe("opencode");
+    expect(getLegacyMcpMigrationNotices(project)).toEqual([
+      `${openCodePath}: OpenCode ignores these settings, so the import does too (details in /mcp-adapter): "docs": directTools.`,
+    ]);
+
+    writeJson(adapterPath, { imports: ["opencode"], mcpServers: { docs: { url: "https://docs.test/other" } } });
+    expect(getServerProvenance(undefined, project).get("docs")?.ignoredSettings).toBeUndefined();
+  });
+
+  it("keeps Pi mcp.json ignored settings when a later source replaces the server", async () => {
+    const home = mkdtempSync(join(tmpdir(), "pi-mcp-prov-pi-ignored-home-"));
+    const project = realpathSync(mkdtempSync(join(tmpdir(), "pi-mcp-prov-pi-ignored-project-")));
+    process.env.HOME = home;
+    process.chdir(project);
+    vi.stubEnv("PI_MCP_CONFIG_MODE", "merge");
+    writeJson(join(home, ".pi", "agent", "mcp.json"), { mcpServers: { docs: { url: "https://docs.test/mcp", someUnknownKey: true } } });
+    writeJson(join(home, ".pi", "agent", "mcp-adapter.json"), { mcpServers: { docs: { url: "https://docs.test/other" } } });
+
+    const { getServerProvenance, setPiMcpConfigEnabled } = await import("../config.ts");
+    setPiMcpConfigEnabled(true);
+    try {
+      const provenance = getServerProvenance(undefined, project).get("docs");
+      expect(provenance?.ignoredSettings).toEqual(["someUnknownKey"]);
+      expect(provenance?.ignoredSettingsSource).toBeUndefined();
+    } finally {
+      setPiMcpConfigEnabled(false);
+    }
+  });
+
+  it("does not inherit a global Pi mcp.json ignored list when a project Pi mcp.json redefines the server", async () => {
+    const home = mkdtempSync(join(tmpdir(), "pi-mcp-prov-pi-pi-home-"));
+    const project = realpathSync(mkdtempSync(join(tmpdir(), "pi-mcp-prov-pi-pi-project-")));
+    process.env.HOME = home;
+    process.chdir(project);
+    vi.stubEnv("PI_MCP_CONFIG_MODE", "merge");
+    writeJson(join(home, ".pi", "agent", "mcp.json"), { mcpServers: { s: { url: "https://s.test/mcp", someUnknownKey: true } } });
+    writeJson(join(project, ".pi", "mcp.json"), { mcpServers: { s: { url: "https://s.test/mcp" } } });
+
+    const { getServerProvenance, setPiMcpConfigEnabled } = await import("../config.ts");
+    setPiMcpConfigEnabled(true);
+    try {
+      expect(getServerProvenance(undefined, project).get("s")?.ignoredSettings).toBeUndefined();
+    } finally {
+      setPiMcpConfigEnabled(false);
+    }
+  });
+
+  it("names the host file per field in the dropped-credential notice with host discovery on", async () => {
+    const home = mkdtempSync(join(tmpdir(), "pi-mcp-dropped-host-home-"));
+    const project = realpathSync(mkdtempSync(join(tmpdir(), "pi-mcp-dropped-host-project-")));
+    process.env.HOME = home;
+    process.chdir(project);
+    const globalOpenCode = join(home, ".config", "opencode", "opencode.json");
+    const adapterPath = join(home, ".pi", "agent", "mcp-adapter.json");
+    writeJson(globalOpenCode, { mcp: { docs: { type: "remote", url: "https://docs.test/mcp", headers: { Authorization: "Bearer t" } } } });
+    writeJson(join(project, "opencode.json"), { mcp: { docs: { timeout: 5000 } } });
+    writeJson(adapterPath, { settings: { hostConfigDiscovery: "on" }, mcpServers: { docs: { url: "https://docs.test/v2/mcp" } } });
+
+    const { getLegacyMcpMigrationNotices } = await import("../config.ts");
+    expect(getLegacyMcpMigrationNotices(project)).toContain(
+      `"docs": ignoring headers from ${globalOpenCode}, because ${adapterPath} sets a different url for this server. Use one url, or set it next to that url.`,
+    );
+  });
+
   it("imports OpenCode v2 project servers through host discovery", async () => {
     const home = mkdtempSync(join(tmpdir(), "pi-mcp-opencode-v2-home-"));
     const project = mkdtempSync(join(tmpdir(), "pi-mcp-opencode-v2-project-"));
@@ -2413,8 +2663,12 @@ describe("config discovery", () => {
       mcp: { shouldNotLoad: { type: "local", command: ["unexpected"] } },
     });
 
-    const { loadMcpConfig } = await import("../config.ts");
+    const { getLegacyMcpMigrationNotices, loadMcpConfig } = await import("../config.ts");
     expect(loadMcpConfig().mcpServers).toEqual({});
+    writeJson(join(home, ".config", "opencode", "opencode.json"), {
+      mcp: { shouldNotLoad: { type: "local", command: ["unexpected"], env: { A: "1" } } },
+    });
+    expect(getLegacyMcpMigrationNotices(project)).toEqual([]);
   });
 
   it("imports OpenCode servers from the project V1 config", async () => {
@@ -2582,6 +2836,12 @@ describe("config discovery", () => {
       url: "https://search.parallel.ai/mcp",
       protocolVersion: "auto",
       directTools: true,
+    });
+    expect(KNOWN_SERVER_PRESETS.find(({ id }) => id === "github")?.entry).toEqual({
+      url: "https://api.githubcopilot.com/mcp/",
+      auth: "bearer",
+      bearerToken: "!gh auth token",
+      protocolVersion: "auto",
     });
     expect(KNOWN_SERVER_PRESETS.find(({ id }) => id === "chrome-devtools")?.entry.protocolVersion).toBeUndefined();
   });

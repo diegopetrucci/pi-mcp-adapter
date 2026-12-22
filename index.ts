@@ -1433,6 +1433,7 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions = {}) {
     if (
       programmaticConfig
       || !session.ctx.hasUI
+      || session.ctx.mode !== "tui"
       || typeof pi.registerMcpServer !== "function"
       || !existsSync(getPiMcpAuthPath())
     ) return Promise.resolve();

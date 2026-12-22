@@ -21,7 +21,7 @@ const mocks = vi.hoisted(() => ({
   executeAuthStart: vi.fn(),
   executeCall: vi.fn(),
   executeConnect: vi.fn(),
-  executeDescribe: vi.fn(),
+  executeGuardedDescribe: vi.fn(),
   executeList: vi.fn(),
   executeSearch: vi.fn(),
   executeStatus: vi.fn(),
@@ -61,7 +61,7 @@ vi.mock("../proxy-modes.ts", () => ({
   executeAuthStart: mocks.executeAuthStart,
   executeCall: mocks.executeCall,
   executeConnect: mocks.executeConnect,
-  executeDescribe: mocks.executeDescribe,
+  executeGuardedDescribe: mocks.executeGuardedDescribe,
   executeList: mocks.executeList,
   executeSearch: mocks.executeSearch,
   executeStatus: mocks.executeStatus,
@@ -492,7 +492,7 @@ describe("mcp runtime", () => {
     mocks.executeAuthComplete.mockResolvedValue({ content: [{ type: "text", text: "auth-complete" }] });
     mocks.executeCall.mockResolvedValue({ content: [{ type: "text", text: "tool" }] });
     mocks.executeConnect.mockResolvedValue({ content: [{ type: "text", text: "connect" }] });
-    mocks.executeDescribe.mockResolvedValue({ content: [{ type: "text", text: "describe" }] });
+    mocks.executeGuardedDescribe.mockResolvedValue({ content: [{ type: "text", text: "describe" }] });
     mocks.executeSearch.mockResolvedValue({ content: [{ type: "text", text: "search" }] });
     mocks.executeList.mockResolvedValue({ content: [{ type: "text", text: "list" }] });
     mocks.executeStatus.mockResolvedValue({ content: [{ type: "text", text: "status" }] });
@@ -535,7 +535,7 @@ describe("mcp runtime", () => {
     );
     expect(mocks.executeCall.mock.calls[0][4]()).toEqual(pi.getAllTools());
     expect(mocks.executeConnect).toHaveBeenCalledWith(state, "demo", controller.signal);
-    expect(mocks.executeDescribe).toHaveBeenCalledWith(state, "demo_search", undefined);
+    expect(mocks.executeGuardedDescribe).toHaveBeenCalledWith(state, "demo_search", undefined);
     expect(mocks.executeSearch).toHaveBeenCalledWith(state, "demo", true, "demo", false, undefined, undefined, undefined, undefined);
     expect(mocks.executeList).toHaveBeenCalledWith(state, "demo");
     expect(mocks.executeStatus).toHaveBeenCalledWith(state);

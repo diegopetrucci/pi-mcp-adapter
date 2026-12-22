@@ -1146,7 +1146,7 @@ describe("index facade lifecycle", () => {
       executeAuthStart: vi.fn(),
       executeCall: vi.fn(),
       executeConnect: vi.fn(),
-      executeDescribe: vi.fn(),
+      executeGuardedDescribe: vi.fn(),
       executeList: vi.fn(),
       executeSearch: vi.fn(),
       executeStatus: vi.fn(),

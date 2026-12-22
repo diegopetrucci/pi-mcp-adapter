@@ -51,7 +51,7 @@ const mocks = vi.hoisted(() => ({
   executeAuthStart: vi.fn(),
   executeCall: vi.fn(),
   executeConnect: vi.fn(),
-  executeDescribe: vi.fn(),
+  executeGuardedDescribe: vi.fn(),
   executeList: vi.fn(),
   executeSearch: vi.fn(),
   executeStatus: vi.fn(),
@@ -163,7 +163,7 @@ vi.mock("../proxy-modes.ts", async () => {
   executeAuthStart: mocks.executeAuthStart,
   executeCall: mocks.executeCall,
   executeConnect: mocks.executeConnect,
-  executeDescribe: mocks.executeDescribe,
+  executeGuardedDescribe: mocks.executeGuardedDescribe,
   executeList: mocks.executeList,
   executeSearch: mocks.executeSearch,
   executeStatus: mocks.executeStatus,
@@ -5109,7 +5109,7 @@ describe("mcpAdapter session lifecycle", () => {
       details: { mode: "describe", server: "codegraph" },
     };
     mocks.initializeMcp.mockResolvedValue(state);
-    mocks.executeDescribe.mockReturnValue(describeResult);
+    mocks.executeGuardedDescribe.mockReturnValue(describeResult);
 
     const { api, handlers } = await loadAdapter();
     await handlers.get("session_start")?.({}, {});
@@ -5122,7 +5122,43 @@ describe("mcpAdapter session lifecycle", () => {
       server: "codegraph",
     })).toBe(describeResult);
 
-    expect(mocks.executeDescribe).toHaveBeenCalledWith(state, "codegraph_explore", "codegraph");
+    expect(mocks.executeGuardedDescribe).toHaveBeenCalledWith(state, "codegraph_explore", "codegraph");
+  });
+
+  it("rejects a pending describe result after the session is replaced", async () => {
+    const state = createState();
+    const describeResult = { content: [{ type: "text", text: "stale description" }], details: { mode: "describe" } };
+    const pendingDescribe = createDeferred<typeof describeResult>();
+    mocks.initializeMcp.mockResolvedValue(state);
+    mocks.executeGuardedDescribe.mockReturnValue(pendingDescribe.promise);
+    const { api, handlers } = await loadAdapter();
+    await handlers.get("session_start")?.({}, {});
+    await Promise.resolve();
+    await Promise.resolve();
+    const execution = registeredTool(api, "mcp").execute("describe-pending", { describe: "demo_search" });
+    await vi.waitFor(() => expect(mocks.executeGuardedDescribe).toHaveBeenCalledOnce());
+
+    await handlers.get("session_start")?.({}, {});
+    pendingDescribe.resolve(describeResult);
+
+    await expect(execution).rejects.toThrow("MCP extension session restarted");
+  });
+
+  it("rejects an unknown proxy action instead of running another mode", async () => {
+    const state = createState();
+    mocks.initializeMcp.mockResolvedValue(state);
+    const { api, handlers } = await loadAdapter();
+    await handlers.get("session_start")?.({}, {});
+    await Promise.resolve();
+    await Promise.resolve();
+    const result = await registeredTool(api, "mcp").execute("call-1", { server: "wiki", action: "stale-key", args: '{"page":"home"}' });
+
+    expect(result.content[0].text).toBe(
+      "Unknown action \"stale-key\". Valid actions: 'ui-messages', 'auth-start', or 'auth-complete'.",
+    );
+    expect(result.details).toEqual({ mode: "action", error: "unknown_action", action: "stale-key" });
+    expect(mocks.executeList).not.toHaveBeenCalled();
+    expect(mocks.executeStatus).not.toHaveBeenCalled();
   });
 
   it("forwards native object proxy args into executeCall", async () => {
@@ -5451,7 +5487,9 @@ describe("mcpAdapter session lifecycle", () => {
 
   it("warns once at session start and surfaces the legacy-config notice in status", async () => {
     const notice = "pi-mcp-adapter no longer reads /project/.pi/mcp.json. Move it with: mv old new";
-    mocks.getLegacyMcpMigrationNotices.mockReturnValue([notice]);
+    const uiOnly = "/o.json: OpenCode ignores these settings, so the import does too";
+    mocks.getLegacyMcpMigrationNotices.mockImplementation(((_cwd: string, _path: string | undefined, scope = "all") =>
+      scope === "model" ? [notice] : scope === "ui" ? [uiOnly] : [notice, uiOnly]) as never);
     const state = createState();
     mocks.initializeMcp.mockResolvedValue(state);
     const { api, handlers } = await loadAdapter();
@@ -5460,11 +5498,14 @@ describe("mcpAdapter session lifecycle", () => {
     await handlers.get("session_start")?.({}, { hasUI: true, ui, cwd: "/project" });
     await Promise.resolve();
     await Promise.resolve();
-    expect(ui.notify).toHaveBeenCalledTimes(1);
+    // The startup UI notice still shows both kinds.
+    expect(ui.notify).toHaveBeenCalledTimes(2);
     expect(ui.notify).toHaveBeenCalledWith(notice, "warning");
+    expect(ui.notify).toHaveBeenCalledWith(uiOnly, "warning");
 
     await registeredTool(api, "mcp").execute("status", {});
-    expect(mocks.executeStatus).toHaveBeenCalledWith(expect.objectContaining({ migrationNotices: [notice] }));
+    // Model-visible status state carries only the pre-existing notices; the new kinds live in uiNotices.
+    expect(mocks.executeStatus).toHaveBeenCalledWith(expect.objectContaining({ migrationNotices: [notice], uiNotices: [uiOnly] }));
   });
 
   it("uses status notifications instead of ambient panels in memory-config mode", async () => {

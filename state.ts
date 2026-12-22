@@ -48,6 +48,8 @@ export interface McpExtensionState {
   programmaticConfig?: boolean;
   /** Session-scoped notices for legacy mcp.json files the adapter ignores. */
   migrationNotices?: string[];
+  /** Human-only notices; never included in the model-visible mcp status. */
+  uiNotices?: string[];
   /** Install validations must not publish durable cache entries before config persistence. */
   provisionalInstalls?: Set<string>;
   oauthRuntime: McpOAuthRuntime;
