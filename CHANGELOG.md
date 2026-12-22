@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.6.0] - 2026-12-22
+
 ### Fixed
 
 - TLH fork fixes of upstream bugs that remain in upstream `main` after v7.0.1: HTTP request-header command `args` now resolve `${VAR}`, `${VAR:-fallback}`, `$env:VAR` and `{env:VAR}` (the array index was passed as the environment); a source that only overlays an OpenCode-imported server (such as `/mcp` writing `directTools`) keeps the OpenCode ignored-settings report, while one that replaces it (`command`/`url`/`socket`) clears it; on Windows `bash.exe` is looked up on `PATH` only, not the current directory; `doctor` accepts `INVALID_RESULT` and `E…` connection-error codes only from real `Error` objects, not from a server's JSON-RPC `error.data.cause`; the elicitation link destination is the normalized URL, so whitespace in a path or query is no longer altered; and the dropped-credential notice names the host file that supplied each field with host discovery on.
@@ -33,9 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `${VAR:-default}` in config values uses `default` when `VAR` is unset, as in Claude Code's `.mcp.json`. Thanks to [@deniskern](https://github.com/deniskern) for [#892](https://github.com/nicobailon/pi-mcp-adapter/pull/892) ([#878](https://github.com/nicobailon/pi-mcp-adapter/issues/878)).
 - When a `url` override drops credentials from another config file, the adapter now says which settings and which file supplied them, in the startup notice and the `/mcp-adapter` text-status fallback only (not the `/mcp-adapter` panel, doctor or the model-visible `mcp` status) ([#844](https://github.com/nicobailon/pi-mcp-adapter/pull/844)). The GitHub preset in `/mcp-adapter setup` now signs in with your GitHub CLI token (`!gh auth token`) instead of OAuth, which GitHub does not offer; remove an old `github` entry and add it again ([#845](https://github.com/nicobailon/pi-mcp-adapter/pull/845)). Thanks to [@Milor123](https://github.com/Milor123) for [#841](https://github.com/nicobailon/pi-mcp-adapter/issues/841).
 
-### TLH fork notes - v7.0.1 fix-only intake
+### Security
 
-- Fix-only squash-import of released upstream v7.0.1 (`0beff98`), reviewed against the v5.0.0 intake: adopted fixes are ported or adapted to the fork; every upstream feature is deferred, and the v7.0.1 tag is not merged. See `.upstream-ledger.jsonl` and `docs/tlh-patch-inventory.md` for exceptions and the re-verification walk. Package identity and version are unchanged (`@diegopetrucci/pi-mcp-adapter` 5.5.0); release prep is separate.
+- TLH fork ([#39](https://github.com/diegopetrucci/pi-mcp-adapter/pull/39)): the adapter refuses MCP HTTP access on Node 26 before 26.15.1 (CVE-2026-143945, Node 26 JSON parser); the package `engines` now require `^22.23.4 || ^24.22.1 || ^26.15.1`.
+
+### TLH fork notes - v5.6.0
+
+- Fix-only squash-import of released upstream v7.0.1 (`0beff98`), reviewed against the v5.0.0 intake: adopted fixes are ported or adapted to the fork; every upstream feature is deferred, and the v7.0.1 tag is not merged. See `.upstream-ledger.jsonl` and `docs/tlh-patch-inventory.md` for exceptions and the re-verification walk. Shipped by [#41](https://github.com/diegopetrucci/pi-mcp-adapter/pull/41), together with [#39](https://github.com/diegopetrucci/pi-mcp-adapter/pull/39) (Node 26 runtime check).
+- Minor (not patch) because behavior/config changed: `${VAR:-default}` interpolation in config values, tool names over 64 characters are shortened, unknown `mcp` actions now return an error, and the Node 26 floor is raised to 26.15.1.
+- Node engine requirement: `^22.23.4 || ^24.22.1 || ^26.15.1` (the Node 26 floor was `26.12.1` in 5.5.0).
+- Install pin for TLH automation: `pi install npm:@diegopetrucci/pi-mcp-adapter@5.6.0`.
+- Tag and publish evidence: pending (to be filled after publication).
 
 ## [5.5.0] - 2026-12-18
 
