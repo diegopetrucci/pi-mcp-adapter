@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- On Windows, server-supplied sign-in and URL-elicitation links no longer go through `cmd.exe` or PowerShell, which could run parts of a link such as `&notepad` or `$(notepad)` as commands. Links now go to Windows' default URL handler (`rundll32 url.dll,FileProtocolHandler`) or directly to the browser in your `BROWSER` variable, and only `http` and `https` URLs open. The `open` dependency is removed. On Windows, `BROWSER` must now name an executable on `PATH` or a full path to an `.exe`: it is no longer run through `cmd /c start`, so App Paths names such as `chrome` and `.bat`/`.cmd` wrappers no longer work (the link is still shown if opening fails). Upstream hotfix [#966](https://github.com/nicobailon/pi-mcp-adapter/pull/966), which fixes [#960](https://github.com/nicobailon/pi-mcp-adapter/issues/960) and [#961](https://github.com/nicobailon/pi-mcp-adapter/issues/961).
+
 ## [5.6.0] - 2026-12-22
 
 ### Fixed

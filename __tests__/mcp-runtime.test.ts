@@ -307,6 +307,7 @@ describe("mcp runtime", () => {
       "github",
       state.config,
       expect.objectContaining({ hasUI: true, signal: expect.any(AbortSignal) }),
+      state.openBrowser,
       expect.any(AbortSignal),
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
