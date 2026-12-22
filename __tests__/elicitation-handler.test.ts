@@ -416,6 +416,23 @@ describe("MCP elicitation", () => {
       .toBe(`Continue at (${link}). Then use \`${link}\`.`);
   });
 
+  it.each(["\u00A0", "\t"])("links the normalized href when the URL contains %j, while Open receives the original URL", async (space) => {
+    const { handleElicitationRequest } = await import("../elicitation-handler.ts");
+    const ui = createUi({ select: vi.fn().mockResolvedValue("Open") });
+    const url = `https://example.com/a${space}b?q=x${space}y`;
+    const href = new URL(url).href;
+
+    await handleElicitationRequest({ serverName: "demo", ui, allowUrl: true }, request({
+      mode: "url",
+      message: "Continue",
+      elicitationId: "auth-ws",
+      url,
+    }));
+
+    expect(String(ui.select.mock.calls[0][0])).toContain(`\u001B]8;;${href}\u001B\\`);
+    expect(mocks.open).toHaveBeenCalledWith(url);
+  });
+
   it("rejects URL mode when the client advertised form-only support", async () => {
     const { handleElicitationRequest } = await import("../elicitation-handler.ts");
     const ui = createUi();

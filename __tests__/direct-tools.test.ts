@@ -10,7 +10,7 @@ import {
 } from "../metadata-cache.ts";
 import { buildToolMetadata } from "../tool-metadata.ts";
 import { formatToolName } from "../types.ts";
-import type { McpConfig } from "../types.ts";
+import type { McpConfig, ServerEntry } from "../types.ts";
 import { reconstructToolMetadata } from "../metadata-cache.ts";
 import { updateServerMetadata } from "../init.ts";
 import { markBuiltInAgentPlugin } from "../agent-plugin-provenance.ts";

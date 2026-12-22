@@ -485,8 +485,8 @@ function describeConnectError(err, definition, url) {
     seen.add(current);
     if (typeof current.status === "number") status ??= current.status;
     status ??= /\(HTTP (\d{3})\)/.exec(current.message ?? "")?.[1];
-    if (typeof current.code === "string" && /^E[A-Z]+$/.test(current.code)) codes.add(current.code);
-    if (current.code === "INVALID_RESULT") invalid ??= current;
+    if (current instanceof Error && typeof current.code === "string" && /^E[A-Z]+$/.test(current.code)) codes.add(current.code);
+    if (current instanceof Error && current.code === "INVALID_RESULT") invalid ??= current;
     pending.push(current.cause, current.data?.cause, ...(current instanceof AggregateError ? current.errors : []));
   }
   if (invalid) {

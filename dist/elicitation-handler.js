@@ -359,7 +359,7 @@ export async function handleUrlElicitation(options, params, signal) {
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
         throw new ProtocolError(ProtocolErrorCode.InvalidParams, "URL elicitation only supports HTTP and HTTPS URLs");
     }
-    const urlLink = terminalHyperlink(params.url, params.url);
+    const urlLink = terminalHyperlink(params.url, parsed.href);
     const message = params.message.replace(/\bhttps?:\/\/[^\s<>"']+/gi, candidate => {
         if (!candidate.startsWith(params.url))
             return candidate;

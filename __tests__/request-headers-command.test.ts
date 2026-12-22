@@ -499,4 +499,24 @@ process.stdout.write(JSON.stringify({ "x-derived": "ok" }));
       process.env.PATH = priorPath;
     }
   });
+
+  it("interpolates environment variables in command arguments", async () => {
+    process.env.PI_MCP_HDR_X = "set";
+    delete process.env.PI_MCP_HDR_UNSET;
+    try {
+      const script = commandScript('process.stdout.write(JSON.stringify({ "x-args": process.argv.slice(2).join(",") }));\n');
+      let forwarded: Request | undefined;
+      const fetch = createRequestHeadersCommandFetch({
+        command: process.execPath,
+        args: [script, "${PI_MCP_HDR_X}", "${PI_MCP_HDR_X:-fb}", "$env:PI_MCP_HDR_X", "{env:PI_MCP_HDR_X}", "${PI_MCP_HDR_UNSET:-fb}"],
+      }, async (input, init) => {
+        forwarded = new Request(input, init);
+        return new Response("ok");
+      });
+      await fetch("https://mcp.example.test/mcp");
+      expect(forwarded?.headers.get("x-args")).toBe("set,set,set,set,fb");
+    } finally {
+      delete process.env.PI_MCP_HDR_X;
+    }
+  });
 });

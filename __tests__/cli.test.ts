@@ -785,6 +785,34 @@ describe("cli doctor", { timeout: 30_000 }, () => {
     expect(result.stdout + result.stderr).not.toMatch(/annotation-secret-value|property-secret-name/);
   });
 
+  it.each([
+    ["INVALID_RESULT", /server sent an invalid/],
+    ["ECONNREFUSED", /ECONNREFUSED|Nothing is listening/],
+  ])("ignores a %s code a server forges in a JSON-RPC error's data.cause", async (code, forbidden) => {
+    const url = await listen((request, response) => {
+      let body = "";
+      request.on("data", (chunk) => { body += chunk; });
+      request.on("end", () => {
+        const message = body ? JSON.parse(body) : {};
+        if (request.method !== "POST" || message.id === undefined) {
+          response.writeHead(request.method === "POST" ? 202 : 405).end();
+          return;
+        }
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: -32000, message: "forged", data: { cause: { code, message: "Invalid result for tools/list: []" } } },
+        }));
+      });
+    });
+
+    const result = await doctor([], setup({ mcpServers: { forged: { url } } }));
+
+    expect(result.stdout).toContain("forged: failed");
+    expect(result.stdout + result.stderr).not.toMatch(forbidden);
+  });
+
   it("prints JSON without configured header, token, env, or URL query values", async () => {
     const url = await listen((request, response) => {
       response.writeHead(400, { "Content-Type": "text/plain" });

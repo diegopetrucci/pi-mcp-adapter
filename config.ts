@@ -331,8 +331,9 @@ function getDroppedCredentialNotices(cwd: string, overridePath?: string): string
 
   const host = !isExclusiveConfigMode() && getConfiguredHostConfigDiscovery(overridePath, cwd) === "on"
     ? loadDiscoveredHostConfigs(cwd)
-    : { config: { mcpServers: {} }, serverSources: new Map<string, ImportedServerSource>() };
-  const hostFile = (name: string) => host.serverSources.get(name)?.path ?? "a host config";
+    : { config: { mcpServers: {} }, serverSources: new Map<string, ImportedServerSource>(), keySources: undefined };
+  const hostFile = (name: string, field: string) =>
+    host.keySources?.get(name)?.get(field) ?? host.serverSources.get(name)?.path ?? "a host config";
   let servers = host.config.mcpServers;
   let files = credentialFiles(servers, hostFile);
   const sourceSpecs = getConfigSources(overridePath, cwd);
@@ -824,6 +825,7 @@ function isAgentsImportActive(sourceSpecs: ConfigSourceSpec[], cwd: string): boo
 function loadDiscoveredHostConfigs(cwd: string): LoadedHostConfig {
   let config: McpConfig = { mcpServers: {} };
   const serverSources = new Map<string, ImportedServerSource>();
+  const keySources = new Map<string, Map<string, string>>();
   for (const importKind of HOST_IMPORT_KINDS) {
     const imported = loadImportedConfig(importKind, cwd, `Failed to discover imported MCP config from ${importKind}:`);
     if (!imported) continue;
@@ -834,9 +836,13 @@ function loadDiscoveredHostConfigs(cwd: string): LoadedHostConfig {
     for (const name of Object.keys(servers)) {
       const source = imported.serverSources.get(name);
       if (source?.scope === "project" || !serverSources.has(name)) serverSources.set(name, source ?? imported.source);
+      const keys = imported.keySources?.get(name);
+      // A later kind without per-key sources must not leave an earlier kind's file attributed to its fields.
+      if (keys) keySources.set(name, new Map([...keySources.get(name) ?? [], ...keys]));
+      else keySources.delete(name);
     }
   }
-  return { config, serverSources };
+  return { config, serverSources, keySources };
 }
 
 function getConfigConflicts(
@@ -2659,16 +2665,23 @@ export function getServerProvenance(overridePath?: string, cwd = process.cwd()):
     for (const name of Object.keys(loaded.mcpServers)) {
       // Adapter writes always target adapter-owned files, even when the entry
       // originated in a shared/native/imported source.
-      // A source that defines the server replaces an OpenCode import, so its OpenCode list no longer applies.
+      // Only an entry that replaces the server (as in mergeServerMaps) drops the list below it; an overlay such as
+      // `directTools` alone keeps the imported definition, so its OpenCode ignored settings still apply.
       const below = provenance.get(name);
-      const ignoredSettings = loaded.ignoredSettings
-        ? loaded.ignoredSettings.get(name)
-        : below?.ignoredSettingsSource === "opencode" ? undefined : below?.ignoredSettings;
+      const entry = loaded.mcpServers[name];
+      const replaces = typeof entry?.command === "string" || typeof entry?.url === "string" || typeof entry?.socket === "string";
+      // Pi native files always carry their own (possibly empty) list and never inherit one.
+      // Other sources inherit unless the entry replaces an OpenCode-sourced list.
+      const own = loaded.ignoredSettings?.get(name);
+      const inherited = loaded.ignoredSettings === undefined
+        && (!replaces || below?.ignoredSettingsSource !== "opencode") && below?.ignoredSettings !== undefined
+        ? { ignoredSettings: below.ignoredSettings, ...(below.ignoredSettingsSource ? { ignoredSettingsSource: below.ignoredSettingsSource } : {}) }
+        : {};
       provenance.set(name, {
         path: adapterPath,
         kind: source.kind,
         ...(source.importKind !== undefined ? { importKind: source.importKind } : {}),
-        ...(ignoredSettings !== undefined ? { ignoredSettings } : {}),
+        ...(own !== undefined ? { ignoredSettings: own } : inherited),
       });
     }
     effectiveConfig = mergeConfigs(effectiveConfig, expandImports(loaded, cwd).config);

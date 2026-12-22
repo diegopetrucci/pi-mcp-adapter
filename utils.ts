@@ -193,6 +193,11 @@ const COMMAND_SECRET_MAX_OUTPUT_BYTES = 1024 * 1024;
 
 let windowsCommandBash: string | null | undefined;
 
+/** Test hook: forget the cached Windows bash lookup. */
+export function resetWindowsCommandBashCache(): void {
+  windowsCommandBash = undefined;
+}
+
 function isLegacyWslBash(path: string): boolean {
   return /^[a-z]:\\windows\\(?:system32|sysnative)\\bash\.exe$/.test(path.replace(/\//g, "\\").toLowerCase());
 }
@@ -204,7 +209,7 @@ function findWindowsBash(): string | null {
   const found = installs.find(path => existsSync(path));
   if (found) return found;
   try {
-    const result = spawnSync("where", ["bash.exe"], { encoding: "utf8", timeout: 5000, windowsHide: true });
+    const result = spawnSync("where", ["$PATH:bash.exe"], { encoding: "utf8", timeout: 5000, windowsHide: true });
     if (result.status !== 0 || !result.stdout) return null;
     return result.stdout.split(/\r?\n/)
       .map(line => line.trim())

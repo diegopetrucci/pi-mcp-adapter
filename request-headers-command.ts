@@ -210,7 +210,7 @@ function resolvedCommand(config: HttpRequestHeadersCommand): {
   }
   return {
     command: interpolateEnvVars(config.command),
-    args: (config.args ?? []).map(interpolateEnvVars),
+    args: (config.args ?? []).map((argument) => interpolateEnvVars(argument)),
     env: {
       ...process.env,
       ...Object.fromEntries(
