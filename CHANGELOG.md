@@ -7,9 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.6.1] - 2026-12-22
+
 ### Security
 
 - On Windows, server-supplied sign-in and URL-elicitation links no longer go through `cmd.exe` or PowerShell, which could run parts of a link such as `&notepad` or `$(notepad)` as commands. Links now go to Windows' default URL handler (`rundll32 url.dll,FileProtocolHandler`) or directly to the browser in your `BROWSER` variable, and only `http` and `https` URLs open. The `open` dependency is removed. On Windows, `BROWSER` must now name an executable on `PATH` or a full path to an `.exe`: it is no longer run through `cmd /c start`, so App Paths names such as `chrome` and `.bat`/`.cmd` wrappers no longer work (the link is still shown if opening fails). Upstream hotfix [#966](https://github.com/nicobailon/pi-mcp-adapter/pull/966), which fixes [#960](https://github.com/nicobailon/pi-mcp-adapter/issues/960) and [#961](https://github.com/nicobailon/pi-mcp-adapter/issues/961).
+
+### TLH fork notes - v5.6.1
+
+- Patch release shipping [#44](https://github.com/diegopetrucci/pi-mcp-adapter/pull/44): the hotfix intake of unreleased upstream `f7a63f3` (#966), recorded as the `hotfix` row of `.upstream-ledger.jsonl`.
+- Patch (not minor) because it is a security fix with no new features; the Windows `BROWSER` and http/https-only behavior changes are noted in the Security entry above.
+- Node engine requirement unchanged from 5.6.0: `^22.23.4 || ^24.22.1 || ^26.15.1`.
+- Install pin for TLH automation: `pi install npm:@diegopetrucci/pi-mcp-adapter@5.6.1`.
+- Tag and publish evidence: pending (to be filled after publication).
 
 ## [5.6.0] - 2026-12-22
 
