@@ -67,7 +67,7 @@ While the built-in is turned on, Pi may warn at startup and `/reload` that it wa
 
 ## Install
 
-If you use Node 26, upgrade the host to 26.15.1 or later in the 26.x line and restart Pi before using the adapter. Version 5.6.0 refuses Node 26 releases before 26.15.1; keep the host patched independently.
+If you use Node 26, upgrade the host to 26.15.1 or later in the 26.x line and restart Pi before using the adapter. Version 5.6.0 refuses MCP HTTP access on Node 26 releases before 26.15.1 (stdio servers still run); keep the host patched independently.
 
 ```bash
 pi install npm:@diegopetrucci/pi-mcp-adapter@5.6.0
