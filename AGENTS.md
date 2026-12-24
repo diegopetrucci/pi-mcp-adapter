@@ -46,4 +46,5 @@
 - Preserve upstream-compatible MCP config semantics, proxy/direct tool contracts, and auth/setup UX unless an approved ticket says otherwise.
 - Keep user-owned configuration and on-disk state stable unless the task explicitly changes them.
 - Update docs/tests together with behavior changes when they materially reduce fork risk.
+- After publishing a release, record its tag and publish evidence in `CHANGELOG.md`, `README.md`, `docs/UPSTREAM-SYNC.md`, and `docs/tlh-patch-inventory.md`, then commit and push that directly to `main`. This follow-up needs no PR and no separate approval. It covers release evidence only.
 - For docs-only work, inspect `git status` and `git diff`; run `npm test` when runtime behavior is touched or when confidence requires it.
