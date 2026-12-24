@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.6.2] - 2026-12-24
+
+### Fixed
+
+- Startup is faster, undoing a slowdown introduced in 5.6.0. Checking your MCP config files for legacy settings no longer looks up the same file locations over and over; each lookup is now reused within a single config read and never kept between reads, so config results and write protections are unchanged.
+
+### TLH fork notes - v5.6.2
+
+- Fork-only patch release: no upstream intake and no `.upstream-ledger.jsonl` row. It ships the config path identity memoization fix described above.
+- Node engine requirement unchanged from 5.6.1: `^22.23.4 || ^24.22.1 || ^26.15.1`.
+- Install pin for TLH automation: `pi install npm:@diegopetrucci/pi-mcp-adapter@5.6.2`.
+- Tag and publish evidence: pending (to be filled after publication).
+
 ## [5.6.1] - 2026-12-22
 
 ### Security

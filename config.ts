@@ -281,6 +281,9 @@ function legacyMcpConfigHasContent(filePath: string): boolean {
  * dropped url-override credentials) are for the startup notice, /mcp-adapter and doctor only.
  */
 export function getLegacyMcpMigrationNotices(cwd = process.cwd(), overridePath?: string, scope: "all" | "model" | "ui" = "all"): string[] {
+  return withIdentityMemo(() => getLegacyMcpMigrationNoticesImpl(cwd, overridePath, scope));
+}
+function getLegacyMcpMigrationNoticesImpl(cwd: string, overridePath: string | undefined, scope: "all" | "model" | "ui"): string[] {
   return [
     ...(scope !== "ui" ? getPiMcpConfigNotices(cwd, overridePath) : []),
     ...(scope !== "model" ? [...getOpenCodeImportNotices(cwd, overridePath), ...getDroppedCredentialNotices(cwd, overridePath)] : []),
@@ -657,6 +660,9 @@ export function loadMcpConfig(overridePath?: string, cwd = process.cwd()): McpCo
 }
 
 export function loadMcpConfigWithSources(overridePath?: string, cwd = process.cwd()): LoadedMcpConfig {
+  return withIdentityMemo(() => loadMcpConfigWithSourcesImpl(overridePath, cwd));
+}
+function loadMcpConfigWithSourcesImpl(overridePath: string | undefined, cwd: string): LoadedMcpConfig {
   const sourceSpecs = getConfigSources(overridePath, cwd);
   const hostConfigDiscovery = getConfiguredHostConfigDiscovery(overridePath, cwd);
   const projectServers = new Map<string, ProjectServerSource>();
@@ -1097,7 +1103,27 @@ function getConfigSources(overridePath?: string, cwd = process.cwd()): ConfigSou
 type ConfigOwnership = "pi-global" | "pi-project" | "pi-native-global" | "pi-native-project" | "shared-global" | "shared-project" | "agents" | "host" | "other";
 type ConfigWriteIntent = "pi-global" | "pi-project" | "shared-global" | "shared-project" | "shared";
 
-function getConfigPathIdentity(path: string, seen = new Set<string>()): string {
+let identityMemo: Map<string, string> | undefined;
+/**
+ * Memoizes config path identities (filesystem symlink resolution) for one outermost synchronous
+ * config read, because a single read re-derives the same sources many times. The memo is cleared
+ * when the read ends. Writes must never run inside it: a stale identity could let a write pass the
+ * alias/ownership checks, so resolveWritableConfigPath throws while the memo is active.
+ */
+function withIdentityMemo<T>(read: () => T extends PromiseLike<unknown> ? never : T): T {
+  if (identityMemo) return read();
+  identityMemo = new Map();
+  try { return read(); } finally { identityMemo = undefined; }
+}
+function getConfigPathIdentity(path: string): string {
+  const absolute = resolve(path);
+  const known = identityMemo?.get(absolute);
+  if (known !== undefined) return known;
+  const identity = resolveConfigPathIdentity(absolute);
+  identityMemo?.set(absolute, identity);
+  return identity;
+}
+function resolveConfigPathIdentity(path: string, seen = new Set<string>()): string {
   const absolute = resolve(path);
   if (seen.has(absolute)) return absolute;
   const nextSeen = new Set(seen).add(absolute);
@@ -1108,11 +1134,11 @@ function getConfigPathIdentity(path: string, seen = new Set<string>()): string {
     // yet, then resolve existing parent symlinks for ordinary missing paths.
     try {
       const linkTarget = readlinkSync(absolute);
-      return getConfigPathIdentity(isAbsolute(linkTarget) ? linkTarget : resolve(dirname(absolute), linkTarget), nextSeen);
+      return resolveConfigPathIdentity(isAbsolute(linkTarget) ? linkTarget : resolve(dirname(absolute), linkTarget), nextSeen);
     } catch {
       const parent = dirname(absolute);
       if (parent === absolute) return absolute;
-      return join(getConfigPathIdentity(parent, nextSeen), relative(parent, absolute));
+      return join(resolveConfigPathIdentity(parent, nextSeen), relative(parent, absolute));
     }
   }
 }
@@ -1139,6 +1165,7 @@ function classifyConfigPath(filePath: string, cwd: string): ConfigOwnership {
 }
 
 function resolveWritableConfigPath(filePath: string, cwd: string, intent: ConfigWriteIntent): string {
+  if (identityMemo) throw new Error("Internal error: config writes must not run inside a memoized config read");
   assertNotAliasedToHostTool(filePath, cwd);
   const targetPath = getConfigPathIdentity(resolve(cwd, filePath));
   const ownership = classifyConfigPath(targetPath, cwd);
@@ -2607,6 +2634,9 @@ function getAdapterWritePath(source: ConfigSourceSpec, cwd: string): string {
 }
 
 export function getServerProvenance(overridePath?: string, cwd = process.cwd()): Map<string, ServerProvenance> {
+  return withIdentityMemo(() => getServerProvenanceImpl(overridePath, cwd));
+}
+function getServerProvenanceImpl(overridePath: string | undefined, cwd: string): Map<string, ServerProvenance> {
   const provenance = new Map<string, ServerProvenance>();
   const globalAdapterPath = getPiGlobalConfigPath(undefined, cwd);
   const hostDiscoveryOn = !isExclusiveConfigMode() && getConfiguredHostConfigDiscovery(overridePath, cwd) === "on";
