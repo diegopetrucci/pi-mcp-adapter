@@ -1,5 +1,4 @@
 import { spawnSync } from "node:child_process";
-import * as nodeModule from "node:module";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEventBus, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { InMemoryTransport, type CallToolResult, type Transport } from "@modelcontextprotocol/client";
@@ -385,7 +384,6 @@ describe("host-managed MCP adapter", () => {
     expect(fixture.reads).toEqual([uri]);
   });
 
-  // module.registerHooks needs Node 22.15+/23.5+; the package supports Node 20.
   it("does not report a dispatched tool as not run when a later linked read is refused", async () => {
     const uri = "file:///chart.png";
     const fixture = createFixture(async () => ({ content: [{ type: "resource_link", uri, name: "chart" }] }));
@@ -405,7 +403,7 @@ describe("host-managed MCP adapter", () => {
     expect(fixture.reads).toEqual([]);
   });
 
-  it.skipIf(!("registerHooks" in nodeModule))("loads without auth, keyring, config, or session-recovery modules", () => {
+  it("loads without auth, keyring, config, or session-recovery modules", () => {
     const entry = new URL("../host-managed.ts", import.meta.url).href;
     const probe = [
       'import { registerHooks } from "node:module";',

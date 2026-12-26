@@ -54,7 +54,6 @@ export function combineAbortSignals(...signals: Array<AbortSignal | undefined>):
   if (active.length === 1) return active[0];
   if (typeof AbortSignal.any === "function") return AbortSignal.any(active);
 
-  // AbortSignal.any was added after Node 20.0.0, our minimum supported version.
   const controller = new AbortController();
   const alreadyAborted = active.find(signal => signal.aborted);
   if (alreadyAborted) {
